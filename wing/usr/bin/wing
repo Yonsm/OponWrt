@@ -39,7 +39,7 @@ if [ $_MODE = ROUTER ]; then
 	_GFW_LIST=${WING_GFW_LIST:-$_GFW_LIST}
 fi
 
-# 选项：WING_MODE=auto|sys|pac|tun|soc   WING_RULE=gfw|chn|all|dir
+# 选项：WING_MODE=auto|sys|pac|tun|red|soc   WING_RULE=gfw|chn|all|dir
 # 只有启动校验选项并解析出实际模式；停止、暂停按系统现状撤销，不受参数影响
 case $1 in
 stop|pause|resume|status|-s|update|-h) ;;
@@ -47,12 +47,13 @@ stop|pause|resume|status|-s|update|-h) ;;
 	_MODE_SEL=$(printf '%s' "${WING_MODE:-auto}" | tr 'A-Z' 'a-z')
 	case $_MODE_SEL in
 	auto)
-		if [ $_MODE = ROUTER ]; then _MODE_SEL=tun
+		if [ $_MODE = ROUTER ]; then _MODE_SEL=red
+		elif type sing-box >/dev/null 2>&1 && { sudo -n true 2>/dev/null || [ -t 0 ]; }; then _MODE_SEL=tun
 		elif [ $_OS = MACOS ]; then _MODE_SEL=pac
 		else _MODE_SEL=soc; fi
 		;;
-	sys|pac|tun|soc) ;;
-	*) echo "Invalid WING_MODE: $WING_MODE (auto|sys|pac|tun|soc)" >&2; exit 1 ;;
+	sys|pac|tun|red|soc) ;;
+	*) echo "Invalid WING_MODE: $WING_MODE (auto|sys|pac|tun|red|soc)" >&2; exit 1 ;;
 	esac
 	case $(printf '%s' "${WING_RULE:-gfw}" | tr 'A-Z' 'a-z') in
 	gfw) ;;
@@ -60,13 +61,28 @@ stop|pause|resume|status|-s|update|-h) ;;
 	*) echo "Invalid WING_RULE: $WING_RULE (gfw|chn|all|dir)" >&2; exit 1 ;;
 	esac
 	case $_MODE_SEL in
+	red) [ $_MODE = ROUTER ] || { echo "WING_MODE=red is only for router" >&2; exit 1; } ;;
+	tun)
+		if [ $_MODE = ROUTER ]; then _MODE_SEL=red
+		elif ! type sing-box >/dev/null 2>&1; then
+			echo "WING_MODE=tun requires sing-box" >&2; exit 1
+		fi
+		;;
 	sys) [ $_OS = MACOS ] || { echo "WING_MODE=sys is only for macOS" >&2; exit 1; } ;;
 	pac) [ $_MODE != ROUTER ] || { echo "WING_MODE=pac is not for router" >&2; exit 1; } ;;
-	tun) [ $_MODE = ROUTER ] || { echo "WING_MODE=tun is not implemented on $_OS yet" >&2; exit 1; } ;;
 	soc) [ $_MODE != ROUTER ] || { echo "WING_MODE=soc is not for router" >&2; exit 1; } ;;
 	esac
 	;;
 esac
+
+# TUN 需要 root；停止类命令看到 /tmp/wing-tun.json 说明上次是 TUN，一并提权
+if [ "$(id -u)" != 0 ]; then
+	_ROOT=
+	[ "$_MODE_SEL" = tun ] && _ROOT=1
+	[ -f /tmp/wing-tun.json ] && case $1 in stop|pause|resume) _ROOT=1;; esac
+	[ -z "$_ROOT" ] || exec sudo env PATH="$PATH" WING_MODE=tun WING_RULE="${WING_RULE:-gfw}" \
+		WING_NETWORK="$WING_NETWORK" WING_GFW_LIST="$WING_GFW_LIST" "$0" "$@"
+fi
 
 log() {
 	case $1 in
@@ -268,16 +284,28 @@ decode_b64() {
 	echo $TEXT | base64 -d
 }
 
+# 从 PAC、TXT 或 dnsmasq CONF 提取域名，生成 sing-box 规则集；TUN 模式使用
+tun_rules() {
+	local OUT=/tmp/wing-rule.json DOMAINS
+	[ -f "$OUT" ] && [ "$OUT" -nt "$_GFW_LIST" ] && return 0
+	DOMAINS=$(grep -ohE '[a-z0-9_]([a-z0-9_-]*\.)+[a-z]{2,}' "$_GFW_LIST" 2>/dev/null |
+		sort -u | sed -e 's/.*/"&"/' | paste -sd, -) && [ -n "$DOMAINS" ] || return 1
+	printf '{"version":1,"rules":[{"domain_suffix":[%s]}]}\n' "$DOMAINS" > "$OUT"
+}
+
 prepare() {
-	[ $_MODE = SERVICE ] && [ "$_MODE_SEL" != "pac" ] && return 0
+	[ "$_MODE_SEL" = soc ] && return 0
+	[ $_MODE = ROUTER ] || [ "$_MODE_SEL" = pac ] || [ "$_MODE_SEL" = tun ] || return 0
 	local IP=${1:-127.0.0.1} PORT=${2:-1080}
 	if [ ! -f $_GFW_LIST ]; then
 		update "$_GFW_LIST" "$IP" "$PORT"
 		[ $_OS = MACOS ] && [ "$_MODE_SEL" = "pac" ] && sudo apachectl restart
 	fi
+	[ "$_MODE_SEL" != tun ] || tun_rules || return 1
 }
 
 inject() {
+	[ "$_MODE_SEL" = tun ] && return 0
 	if [ $_MODE = ROUTER ]; then
 		if [ "$_NFT" = 1 ]; then
 			case $1 in
@@ -372,8 +400,8 @@ inject() {
 }
 
 proxy() {
-	prepare "$3" "$4"
-	if [ $_MODE = ROUTER ]; then
+	prepare "$3" "$4" || return 1
+	if [ $_MODE = ROUTER ] && [ "$_MODE_SEL" != tun ]; then
 		ulimit -n 65536
 		case $2 in
 		*socks5)
@@ -404,7 +432,9 @@ proxy() {
 		fi
 	fi
 	inject -A $3 $4 || return 1
-	if [ $_MODE = ROUTER ]; then
+	if [ "$_MODE_SEL" = tun ]; then
+		echo "MODE: TUN / gfw"
+	elif [ $_MODE = ROUTER ]; then
 		[ "$_NFT" = 1 ] && local FW=nftables || local FW=iptables/ipset
 		echo "FIREWALL: $FW"
 		echo "MODE: redirect / gfw"
@@ -471,8 +501,12 @@ core_xray() {
 
 core_singbox() {
 	type sing-box >/dev/null 2>&1 || return 1
-	local IN=mixed EXTRA TLS= TRANSPORT=
-	[ $RUN_MODE = ROUTER-redir ] && IN=redirect
+	local EXTRA TLS= TRANSPORT= TUN=
+	if [ "$_MODE_SEL" = tun ]; then
+		prepare "$_HOST" "$_PORT" >/dev/null || return 1
+		TUN=',"dns":{"servers":[{"type":"https","tag":"remote","server":"1.1.1.1","detour":"proxy"},{"type":"udp","tag":"local","server":"223.5.5.5"}],"rules":[{"rule_set":"gfw","server":"remote"}],"final":"local"}'
+		TUN="$TUN"',"route":{"auto_detect_interface":true,"default_domain_resolver":{"server":"local"},"rule_set":[{"type":"local","tag":"gfw","format":"source","path":"/tmp/wing-rule.json"}],"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"},{"ip_is_private":true,"outbound":"direct"},{"rule_set":"gfw","outbound":"proxy"}],"final":"direct"}'
+	fi
 	case $PROTOCOL in
 	vmess) EXTRA="\"uuid\":\"$USER\",\"alter_id\":${_aid:-0},\"security\":\"$(json_string "${_scy:-auto}")\"" ;;
 	vless) EXTRA="\"uuid\":\"$USER\",\"flow\":\"$(json_string "$_flow")\"" ;;
@@ -482,16 +516,32 @@ core_singbox() {
 		[ "$_obfs" = salamander ] && EXTRA="$EXTRA,\"obfs\":{\"type\":\"salamander\",\"password\":\"$(json_string "$(url_decode "$_obfs_password")")\"}"
 		;;
 	tuic) EXTRA="\"uuid\":\"$USER\",\"password\":\"$PASS\"" ;;
+	shadowsocks) EXTRA="\"method\":\"$USER\",\"password\":\"$PASS\"" ;;
+	trojan) EXTRA="\"password\":\"$PASS\"" ;;
+	socks) EXTRA="\"version\":\"5\"" ;;
 	esac
-	if { [ $PROTOCOL != vless ] && [ $PROTOCOL != vmess ]; } || [ "${_security:-none}" != none ]; then
-		TLS=",\"tls\":{\"enabled\":true,\"server_name\":\"$SNI\",\"insecure\":true"
-		[ "$_security" = reality ] && TLS="$TLS,\"utls\":{\"enabled\":true,\"fingerprint\":\"$(json_string "${_fp:-chrome}")\"},\"reality\":{\"enabled\":true,\"public_key\":\"$(json_string "$_pbk")\",\"short_id\":\"$(json_string "$_sid")\"}"
-		TLS="$TLS}"
-	fi
+	case $PROTOCOL in
+	shadowsocks|socks) ;;
+	*)
+		{ [ $PROTOCOL = trojan ] || [ "${_security:-none}" != none ]; } && {
+			TLS=",\"tls\":{\"enabled\":true,\"server_name\":\"$SNI\",\"insecure\":true"
+			[ "$_security" = reality ] && TLS="$TLS,\"utls\":{\"enabled\":true,\"fingerprint\":\"$(json_string "${_fp:-chrome}")\"},\"reality\":{\"enabled\":true,\"public_key\":\"$(json_string "$_pbk")\",\"short_id\":\"$(json_string "$_sid")\"}"
+			TLS="$TLS}"
+		}
+		;;
+	esac
 	case $_type in
 	ws|httpupgrade) { [ $PROTOCOL = vless ] || [ $PROTOCOL = vmess ]; } && TRANSPORT=",\"transport\":{\"type\":\"$_type\",\"path\":\"$PATH_VALUE\",\"headers\":{\"Host\":\"$HOST_VALUE\"}}" ;;
 	grpc) { [ $PROTOCOL = vless ] || [ $PROTOCOL = vmess ]; } && TRANSPORT=",\"transport\":{\"type\":\"grpc\",\"service_name\":\"$(json_string "$(url_decode "$_serviceName")")\"}" ;;
 	esac
+	if [ "$_MODE_SEL" = tun ]; then
+		printf '%s\n' "{\"log\":{\"level\":\"warn\"},\"inbounds\":[{\"type\":\"tun\",\"tag\":\"tun\",\"address\":[\"172.19.0.1/30\"],\"auto_route\":true,\"strict_route\":true}],\"outbounds\":[{\"type\":\"$PROTOCOL\",\"tag\":\"proxy\",\"server\":\"$HOST\",\"server_port\":$PORT,$EXTRA$TLS$TRANSPORT},{\"type\":\"direct\",\"tag\":\"direct\"}]$TUN}" > /tmp/wing-tun.json
+		sing-box check -c /tmp/wing-tun.json || return 1
+		XCMD="sing-box run -c /tmp/wing-tun.json"
+		return 0
+	fi
+	local IN=mixed
+	[ $RUN_MODE = ROUTER-redir ] && IN=redirect
 	printf '%s\n' "{\"inbounds\":[{\"type\":\"$IN\",\"listen\":\"$IN_HOST\",\"listen_port\":$IN_PORT}],\"outbounds\":[{\"type\":\"$PROTOCOL\",\"server\":\"$HOST\",\"server_port\":$PORT,$EXTRA$TLS$TRANSPORT}]}" > /tmp/wing-modern.json
 	sing-box check -c /tmp/wing-modern.json || return 1
 	XCMD="sing-box run -c /tmp/wing-modern.json"
@@ -543,7 +593,16 @@ start() {
 	esac
 
 	case $_PROT in
-	trojan*) core_trojan $1 ;;
+	trojan*)
+		if [ "$_MODE_SEL" = tun ]; then
+			PROTOCOL=trojan PORT=${_PORT:-443}
+			HOST=$(json_string "$_HOST") PASS=$(json_string "${_PASS:-$_USER}")
+			SNI=$(json_string "$(url_decode "${_sni:-$_HOST}")")
+			core_singbox $1 || return 1
+		else
+			core_trojan $1
+		fi
+		;;
 	ssr*)
 		if [ -z $_USER ]; then
 			parse_uri `decode_b64 $_HOST`
@@ -567,13 +626,26 @@ start() {
 		else
 			_PASS=$(url_decode "$_PASS")
 		fi
-		([ $_MODE != ROUTER ] || type ss-redir >/dev/null 2>&1 || type sslocal >/dev/null 2>&1) && core_ssx $1 ss || core_ssx $1 ssr "-O origin -o plain"
+		if [ "$_MODE_SEL" = tun ]; then
+			PROTOCOL=shadowsocks PORT=${_PORT:-8388}
+			HOST=$(json_string "$_HOST") USER=$(json_string "$_USER") PASS=$(json_string "$_PASS")
+			core_singbox $1 || return 1
+		elif ([ $_MODE != ROUTER ] || type ss-redir >/dev/null 2>&1 || type sslocal >/dev/null 2>&1); then
+			core_ssx $1 ss
+		else
+			core_ssx $1 ssr "-O origin -o plain"
+		fi
 		;;
 	socks5)
 		[ -z $_PORT ] && _PORT=1080
-		[ $_MODE = ROUTER ] && echo "CORE: ipt2socks" || echo "CORE: remote SOCKS5"
-		proxy $1 $_PROT $_HOST $_PORT
-		return
+		if [ "$_MODE_SEL" = tun ]; then
+			PROTOCOL=socks PORT=$_PORT HOST=$(json_string "$_HOST")
+			core_singbox $1 || return 1
+		else
+			[ $_MODE = ROUTER ] && echo "CORE: ipt2socks" || echo "CORE: remote SOCKS5"
+			proxy $1 $_PROT $_HOST $_PORT
+			return
+		fi
 		;;
 	vmess|vless|hy2|hysteria2|tuic|anytls)
 		local PROTOCOL=$_PROT
@@ -608,7 +680,8 @@ start() {
 		elif [ $PROTOCOL = hysteria2 ]; then
 			case $_obfs in ''|salamander) ;; *) echo "Unsupported obfuscation: $_obfs" >&2; return 1;; esac
 		fi
-		if [ $PROTOCOL = vless ] && [ "$_security" = reality ]; then core_xray || core_singbox || return 1
+		if [ "$_MODE_SEL" = tun ]; then core_singbox $1 || return 1
+		elif [ $PROTOCOL = vless ] && [ "$_security" = reality ]; then core_xray || core_singbox || return 1
 		else core_singbox || core_xray || return 1
 		fi
 		;;
@@ -638,7 +711,7 @@ start() {
 }
 
 stop() {
-	if [ $_MODE = ROUTER ]; then
+	if [ $_MODE = ROUTER ] && [ "$_MODE_SEL" != tun ]; then
 		if type nft >/dev/null 2>&1; then nft delete table inet wing 2>/dev/null; fi
 		if type $_FW >/dev/null 2>&1; then
 			local _NFT=
@@ -649,7 +722,7 @@ stop() {
 		inject -D 2>/dev/null
 	fi
 	killall trojan ssr-local ssr-redir ss-local ss-redir sslocal ssredir ssr-client ipt2socks xray sing-box 2> /dev/null
-	rm -f /tmp/trojan.conf /tmp/ssr.conf /tmp/wing-modern.json /tmp/wing.log /tmp/ipt2socks.log
+	rm -f /tmp/trojan.conf /tmp/ssr.conf /tmp/wing-modern.json /tmp/wing-tun.json /tmp/wing-rule.json /tmp/wing.log /tmp/ipt2socks.log
 	if [ $_MODE = ROUTER ]; then
 		dns off
 		/etc/init.d/dnsmasq restart || return 1
@@ -691,8 +764,10 @@ case $1 in
 start) start 5 "$2" ;;
 stop) stop ;;
 restart) stop && start 5 "$2" ;;
-pause) inject -D && { [ $_OS = LINUX ] || echo "Proxy paused"; } ;;
-resume) resume && { [ $_OS = LINUX ] || echo "Proxy resumed"; } ;;
+pause) [ "$_MODE_SEL" != tun ] || { echo "WING_MODE=tun has no pause; use stop" >&2; exit 1; }
+	inject -D && { [ $_OS = LINUX ] || echo "Proxy paused"; } ;;
+resume) [ "$_MODE_SEL" != tun ] || { echo "WING_MODE=tun has no resume; use start" >&2; exit 1; }
+	resume && { [ $_OS = LINUX ] || echo "Proxy resumed"; } ;;
 update) update "$2" "$3" "$4" ;;
 -s|status) status "$2" ;;
 -h) usage ;;
