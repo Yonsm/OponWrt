@@ -15,9 +15,7 @@ elif [ -f /etc/openwrt_release ]; then
 	_MODE=ROUTER
 	_OS=OPENWRT
 	_GFW_LIST=/etc
-	#_DNSMASQ_CONF=/tmp/dnsmasq.d
 	_DNSMASQ_CONF=/etc/dnsmasq.conf
-	[ -f /etc/gfwlist.conf ] && ! grep -Fq /etc/gfwlist.conf /etc/init.d/dnsmasq && sed -i 's#procd_add_jail_mount /etc/passwd#procd_add_jail_mount /etc/gfwlist.conf /etc/passwd#' /etc/init.d/dnsmasq
 else
 	_MODE=SERVICE
 	if type networksetup >/dev/null 2>&1; then
@@ -71,7 +69,7 @@ stop|pause|resume|status|-s|update|-h) ;;
 	esac
 	_DNS_FILTER=1
 	case $_DNS_CHOICE in 1|3) _DNS_FILTER=0;; esac
-	_DNS_SERVER=${WING_DNS_SEVER:-223.5.5.5}
+	_DNS_SERVER=${WING_DNS_SERVER:-${WING_DNS_SEVER:-223.5.5.5}}
 	_DNS_SEL=fwd
 	if [ $_MODE = ROUTER ]; then
 		case $_DNS_CHOICE in
@@ -117,10 +115,10 @@ _GFW_LIST=${WING_GFW_LIST:-$_GFW_LIST}
 if [ "$(id -u)" != 0 ]; then
 	_ROOT=
 	[ "$_MODE_SEL" = tun ] && _ROOT=1
-	[ -f /tmp/wing-tun.json ] && case $1 in stop|pause|resume) _ROOT=1;; esac
-	[ -z "$_ROOT" ] || exec sudo env PATH="$PATH" WING_MODE=tun WING_RULE="${WING_RULE:-gfw}" \
-		WING_DNS="$WING_DNS" WING_DNS_SEVER="${WING_DNS_SEVER:-}" WING_URL="$WING_URL" \
-		WING_NETWORK="$WING_NETWORK" WING_GFW_LIST="$WING_GFW_LIST" "$0" "$@"
+	[ -f /tmp/wing-tun.json ] && case $1 in stop|restart|pause|resume) _ROOT=1;; esac
+	[ -z "$_ROOT" ] || exec sudo env PATH="$PATH" WING_MODE="${WING_MODE:-$_MODE_SEL}" WING_RULE="${WING_RULE:-gfw}" \
+		WING_DNS="$WING_DNS" WING_DNS_SERVER="${WING_DNS_SERVER:-$WING_DNS_SEVER}" WING_URL="$WING_URL" \
+		WING_NETWORK="$WING_NETWORK" WING_GFW_LIST="$WING_GFW_LIST" WING_TUN_IP="$WING_TUN_IP" "$0" "$@"
 fi
 
 log() {
@@ -129,8 +127,6 @@ log() {
 	2|3) echo "$2" >> /tmp/wing.log;;
 	esac
 }
-
-log $1 "Wing to World on $_OS in $_MODE mode"
 
 usage() {
 	echo "Usage: $0 <[start]|stop|restart|pause|resume|update|status|-s 2/t/s/y/*|-h>"
@@ -150,7 +146,8 @@ dns() {
 		CONF=$CONF/wing.conf
 		rm -f "$CONF"
 	elif [ -f "$CONF" ]; then
-		sed -i.bak -e '/^server=\/#\/127\.0\.0\.1#5354$/d' -e '/^conf-file=.*gfwlist/d' "$CONF" && rm -f "$CONF.bak"
+		sed -i.bak -e '/^server=\/#\/127\.0\.0\.1#5354$/d' -e '/^conf-file=.*gfwlist/d' \
+			-e "\|^conf-file=${_GFW_LIST%.txt}\.conf$|d" "$CONF" && rm -f "$CONF.bak"
 	fi
 	[ "$1" = off ] && return
 
@@ -207,8 +204,9 @@ dns() {
 				fi
 			fi
 			LIST="$GFW_CONF"
-			[ $_OS = OPENWRT ] && ! grep -Fq "$LIST" /etc/init.d/dnsmasq && sed -i "s#procd_add_jail_mount /etc/passwd#procd_add_jail_mount $LIST /etc/passwd#" /etc/init.d/dnsmasq
 		fi
+		[ $_OS = OPENWRT ] && ! grep -Fq "$LIST" /etc/init.d/dnsmasq &&
+			sed -i "s#procd_add_jail_mount /etc/passwd#procd_add_jail_mount $LIST /etc/passwd#" /etc/init.d/dnsmasq
 		if [ "$_NFT" = 1 ] && grep -q '^ipset=/' "$LIST" 2>/dev/null; then
 			sed -i 's|^ipset=/\(.*\)/gfwlist$|nftset=/\1/4#inet#wing#gfwlist|' "$LIST"
 		elif [ "$_NFT" != 1 ] && grep -q '^nftset=/' "$LIST" 2>/dev/null; then
@@ -277,39 +275,35 @@ update() {
 	_FMT=${_GFW_LIST##*.}
 	_GFW_TMP=$(mktemp /tmp/gfwlist.XXXXXX) || return 1
 	if ! curl -fSs --connect-timeout 10 --max-time 60 -o $_GFW_TMP https://yonsm.github.io/OponWrt/wing/etc/gfwlist.txt; then
-		printf 'githubusercontent.com\nyonsm.github.io\n' > $_GFW_TMP
-		echo "Update gfwlist failed! You should run wing update $_GFW_LIST again."
+		echo "Update gfwlist failed! You should run wing update $_GFW_LIST again." >&2
+		if [ -f "$_GFW_LIST" ]; then rm -f "$_GFW_TMP"; return 1; fi
+		printf 'githubusercontent.com\nyonsm.github.io\n' > "$_GFW_TMP"
 	fi
 
 	local TARGET=$_GFW_LIST.tmp SAVE="mv -f"
-	if [ $_OS = MACOS -a $_FMT = pac ]; then
-		TARGET=$(mktemp /tmp/gfwlist.pac.XXXXXX) || { rm $_GFW_TMP; return 1; }
+	if [ $_OS = MACOS ] && [ "$_FMT" = pac ]; then
+		TARGET=$(mktemp /tmp/gfwlist.pac.XXXXXX) || { rm -f "$_GFW_TMP"; return 1; }
 		SAVE=install_pac
 	fi
 
-	if [ $_FMT = conf ]; then
+	case $_FMT in
+	conf)
 		if [ "$_NFT" = 1 ]; then
-			(sed -e 's_^_server=/_' -e 's_$_/127.0.0.1#5354_' $_GFW_TMP &&
-			 sed -e 's_^_nftset=/_' -e 's_$_/4#inet#wing#gfwlist_' $_GFW_TMP) > $TARGET
+			(sed -e 's_^_server=/_' -e 's_$_/127.0.0.1#5354_' "$_GFW_TMP" &&
+			 sed -e 's_^_nftset=/_' -e 's_$_/4#inet#wing#gfwlist_' "$_GFW_TMP") > "$TARGET"
 		else
-			(sed -e 's_^_server=/_' -e 's_$_/127.0.0.1#5354_' $_GFW_TMP &&
-			 sed -e 's_^_ipset=/_' -e 's_$_/gfwlist_' $_GFW_TMP) > $TARGET
-		fi
-	elif [ $_FMT = pac ]; then
-		[ -z "$2" ] && _IP=127.0.0.1 || _IP=$2
-		local PAC_PORT=${3:-1080}
-		(echo "var s = {" &&
-		 sed -e 's/^/"/' -e 's/$/":1,/' $_GFW_TMP &&
-		 echo "}; function FindProxyForURL(u, h) { for (;;) { if (s[h] === 1) return 'SOCKS5 $_IP:$PAC_PORT; DIRECT'; var i = h.indexOf('.'); if (i < 0) return 'DIRECT'; h = h.substring(i + 1); } }") > $TARGET
-	else
-		cat $_GFW_TMP > $TARGET
-	fi
+			(sed -e 's_^_server=/_' -e 's_$_/127.0.0.1#5354_' "$_GFW_TMP" &&
+			 sed -e 's_^_ipset=/_' -e 's_$_/gfwlist_' "$_GFW_TMP") > "$TARGET"
+		fi ;;
+	pac)
+		local PAC_IP=${2:-127.0.0.1} PAC_PORT=${3:-1080}
+		(echo "var s = {" && sed -e 's/^/"/' -e 's/$/":1,/' "$_GFW_TMP" &&
+		 echo "}; function FindProxyForURL(u, h) { for (;;) { if (s[h] === 1) return 'SOCKS5 $PAC_IP:$PAC_PORT; DIRECT'; var i = h.indexOf('.'); if (i < 0) return 'DIRECT'; h = h.substring(i + 1); } }") > "$TARGET" ;;
+	*) cat "$_GFW_TMP" > "$TARGET" ;;
+	esac
 
-	if [ $? != 0 ] || ! $SAVE $TARGET $_GFW_LIST; then
-		rm -f $TARGET $_GFW_TMP
-		return 1
-	fi
-	rm -f $TARGET $_GFW_TMP
+	if [ $? != 0 ] || ! $SAVE "$TARGET" "$_GFW_LIST"; then rm -f "$TARGET" "$_GFW_TMP"; return 1; fi
+	rm -f "$TARGET" "$_GFW_TMP"
 
 	if [ $_MODE = ROUTER ] && [ "$_GFW_LIST" = "$ACTIVE_LIST" ] && [ -z "$2" ]; then
 		echo "Restart Wing to apply the updated list."
@@ -334,62 +328,57 @@ rsplit_str() {
 }
 
 parse_query() {
-	local IFS_BAK=$IFS
+	local IFS_BAK=$IFS KEY VAL
 	IFS=\&
 	for ITEM in $1; do
 		split_str KEY VAL = "$ITEM"
-		[ "$KEY" = obfs-password ] && KEY=obfs_password
+		KEY=$(printf '%s' "$KEY" | tr '-' '_')
+		case $KEY in ''|*[!A-Za-z0-9_]*) continue ;; esac
 		export "_$KEY=$VAL"
 	done
 	IFS=$IFS_BAK
 }
 
 parse_uri() {
-	split_str "_TEXT" _HASH \# "$1"
+	split_str _TEXT _HASH \# "$1"
 	split_str _SERV_PATH _ARGS \? "$_TEXT"
 	parse_query "$_ARGS"
 	split_str _SERV _PATH / "$_SERV_PATH"
 	rsplit_str _USER_PASS _HOST_PORT @ "$_SERV"
-	split_str '_USER' _PASS : "$_USER_PASS"
-	split_str _HOST _PORT : "$_HOST_PORT"
+	split_str _USER _PASS : "$_USER_PASS"
+	case $_HOST_PORT in
+	\[*\]:*) _HOST=${_HOST_PORT#\[}; _HOST=${_HOST%%\]*}; _PORT=${_HOST_PORT##*\]:} ;;
+	\[*\]) _HOST=${_HOST_PORT#\[}; _HOST=${_HOST%\]}; _PORT= ;;
+	*) split_str _HOST _PORT : "$_HOST_PORT" ;;
+	esac
 }
 
 parse_url() {
-	split_str _PROT _TEXT : "$1" R
-	case $_TEXT in
-	//*) _TEXT="${_TEXT:2}" ;;
-	esac
-	[ $_PROT = vmess ] && { _VMESS=${_TEXT%%\#*}; return; }
+	split_str _PROT _TEXT : "$1"
+	_TEXT=${_TEXT#//}
+	[ "$_PROT" = vmess ] && { _VMESS=${_TEXT%%\#*}; return; }
 	parse_uri "$_TEXT"
 }
 
 make_url() {
-	local URL="$_PROT://$_USER"
-	[ "$_PASS" ] && URL="$URL:$_PASS"
-	URL="$URL@$_HOST:$_PORT"
-	[ ! -z $_PATH ] && URL="$URL/$_PATH"
-	[ ! -z $_ARGS ] && URL="$URL?$_ARGS"
-	[ ! -z $_HASH ] && URL="$URL#$_HASH"
-	echo $URL
+	local H=$_HOST; case $H in *:*) H="[$H]";; esac
+	printf '%s://%s%s@%s:%s%s%s%s\n' "$_PROT" "$_USER" "${_PASS:+:$_PASS}" "$H" "$_PORT" \
+		"${_PATH:+/$_PATH}" "${_ARGS:+?$_ARGS}" "${_HASH:+#$_HASH}"
 }
 
 decode_b64() {
-	local CNT=${#1}
-	local REM=$(( $CNT % 4 ))
-	if [ $REM -eq 1 ]; then local TEXT=${1}===
-	elif [ $REM -eq 2 ]; then local TEXT=${1}==
-	elif [ $REM -eq 3 ]; then local TEXT=${1}=
-	else local TEXT=$1
-	fi
-	echo $TEXT | base64 -d
+	local PAD=; case $((${#1} % 4)) in 2) PAD===;; 3) PAD==;; esac
+	printf '%s%s' "$1" "$PAD" | base64 -d
 }
 
-# 从 PAC、TXT 或 dnsmasq CONF 提取域名，生成 sing-box 规则集；TUN 模式使用
 tun_rules() {
-	local OUT=/tmp/wing-rule.json DOMAINS
-	DOMAINS=$(grep -ohE '[a-z0-9_]([a-z0-9_-]*\.)+[a-z]{2,}' "$_GFW_LIST" 2>/dev/null |
-		sort -u | sed -e 's/.*/"&"/' | paste -sd, -) && [ -n "$DOMAINS" ] || return 1
-	printf '{"version":1,"rules":[{"domain_suffix":[%s]}]}\n' "$DOMAINS" > "$OUT"
+	local D
+	case $_GFW_LIST in
+	*.pac) D=$(awk -F'"' '/^"[^"]+":1,$/{if(!s[$2]++){printf "%s\"%s\"",c,$2;c=","}}' "$_GFW_LIST" 2>/dev/null) ;;
+	*.txt) D=$(awk '/^[a-z0-9_]([a-z0-9_-]*\.)+[a-z]{2,}$/{if(!s[$1]++){printf "%s\"%s\"",c,$1;c=","}}' "$_GFW_LIST" 2>/dev/null) ;;
+	*) D=$(grep -ohE '[a-z0-9_]([a-z0-9_-]*\.)+[a-z]{2,}' "$_GFW_LIST" 2>/dev/null | sort -u | sed 's/.*/"&"/' | paste -sd, -) ;;
+	esac
+	[ -n "$D" ] && printf '{"version":1,"rules":[{"domain_suffix":[%s]}]}\n' "$D" > /tmp/wing-rule.json
 }
 
 prepare() {
@@ -404,7 +393,7 @@ prepare() {
 }
 
 inject() {
-	[ "$_MODE_SEL" = tun ] && return 0
+	[ "$1" != -D ] && [ "$_MODE_SEL" = tun ] && return 0
 	if [ $_MODE = ROUTER ]; then
 		if [ "$_NFT" = 1 ]; then
 			case $1 in
@@ -437,7 +426,7 @@ inject() {
 			$_FW $ACTION FORWARD -p udp --dport 443 -m set --match-set gfwlist dst -j REJECT --reject-with icmp-port-unreachable
 		fi
 	elif [ $_OS = MACOS ]; then
-		local PAC_URL= SOCKS_HOST=
+		local PAC_URL= SOCKS_HOST= SAVED_SOCKS=$(cat /tmp/wing-socks 2>/dev/null)
 		# soc 不碰系统设置，不需要网络服务
 		[ "$_MODE_SEL" = soc ] || mac_network || { echo "Could not find valid network" >&2; exit 2; }
 		if [ -n "$WING_NETWORK" ]; then
@@ -448,7 +437,7 @@ inject() {
 		-C)
 			if [ "$PAC_URL" = http://127.0.0.1/gfwlist.pac ]; then
 				networksetup -setautoproxystate "$WING_NETWORK" on
-			elif [ "$SOCKS_HOST" = 127.0.0.1 ]; then
+			elif [ -n "$SOCKS_HOST" ] && [ "$SOCKS_HOST" = "${SAVED_SOCKS:-127.0.0.1}" ]; then
 				networksetup -setsocksfirewallproxystate "$WING_NETWORK" on
 			else
 				echo "Set ALL_PROXY in your shell to resume proxying."
@@ -458,7 +447,7 @@ inject() {
 		-D)
 			[ -n "$PAC_URL" ] && [ "$PAC_URL" = http://127.0.0.1/gfwlist.pac ] &&
 				networksetup -setautoproxystate "$WING_NETWORK" off
-			[ -n "$SOCKS_HOST" ] && [ "$SOCKS_HOST" = 127.0.0.1 ] &&
+			[ -n "$SOCKS_HOST" ] && [ "$SOCKS_HOST" = "${SAVED_SOCKS:-127.0.0.1}" ] &&
 				networksetup -setsocksfirewallproxystate "$WING_NETWORK" off
 			return 0
 			;;
@@ -472,7 +461,8 @@ inject() {
 			sys)
 				echo "Local Network: $WING_NETWORK"
 				echo "export ALL_PROXY=socks5://$2:$3"
-				networksetup setsocksfirewallproxy "$WING_NETWORK" $2 $3
+				echo "$2" > /tmp/wing-socks
+				networksetup -setsocksfirewallproxy "$WING_NETWORK" "$2" "$3"
 				;;
 			*) echo "export ALL_PROXY=socks5h://$2:$3";;
 			esac
@@ -502,6 +492,7 @@ proxy() {
 			elif [ $2 != socks5 ]; then nohup $IPT2SOCKS_CMD -v > /tmp/ipt2socks.log 2>&1 &
 			else $IPT2SOCKS_CMD -v &
 			fi
+			echo $! >> /tmp/wing.pid
 			;;
 		esac
 
@@ -550,7 +541,7 @@ resolve() {
 		*) return ;;
 		esac
 		sleep 5
-		let CNT++
+		CNT=$((CNT + 1))
 	done
 }
 
@@ -563,7 +554,7 @@ json_field() {
 }
 
 url_decode() {
-	printf '%b' "$(printf '%s' "$1" | sed 's/%/\\x/g')"
+	printf '%b' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')"
 }
 
 json_string() {
@@ -577,9 +568,10 @@ is_insecure() {
 core_xray() {
 	case $PROTOCOL in vmess|vless) ;; *) return 1;; esac
 	type xray >/dev/null 2>&1 || return 1
-	local IN=socks SECURITY= TRANSPORT= INSEC= USER_CONFIG="\"encryption\":\"none\",\"flow\":\"$(json_string "$_flow")\""
+	local IN=socks IN_SET='"udp":true' SECURITY= TRANSPORT= INSEC=
+	local USER_CONFIG="\"encryption\":\"none\",\"flow\":\"$(json_string "$_flow")\""
 	[ $PROTOCOL = vmess ] && USER_CONFIG="\"alterId\":${_aid:-0},\"security\":\"$(json_string "${_scy:-auto}")\""
-	[ $RUN_MODE = ROUTER-redir ] && IN=dokodemo-door
+	[ $RUN_MODE = ROUTER-redir ] && { IN=dokodemo-door; IN_SET='"network":"tcp","followRedirect":true'; }
 	is_insecure && INSEC=',"allowInsecure":true'
 	case $_security in
 	tls) SECURITY=",\"tlsSettings\":{\"serverName\":\"$SNI\"$INSEC}" ;;
@@ -590,7 +582,7 @@ core_xray() {
 	grpc) TRANSPORT=",\"grpcSettings\":{\"serviceName\":\"$(json_string "$(url_decode "$_serviceName")")\"}" ;;
 	httpupgrade) TRANSPORT=",\"httpupgradeSettings\":{\"path\":\"$PATH_VALUE\",\"host\":\"$HOST_VALUE\"}" ;;
 	esac
-	printf '%s\n' "{\"inbounds\":[{\"listen\":\"$IN_HOST\",\"port\":$IN_PORT,\"protocol\":\"$IN\",\"settings\":{\"network\":\"tcp\",\"followRedirect\":true}}],\"outbounds\":[{\"protocol\":\"$PROTOCOL\",\"settings\":{\"vnext\":[{\"address\":\"$HOST\",\"port\":$PORT,\"users\":[{\"id\":\"$USER\",$USER_CONFIG}]}]},\"streamSettings\":{\"network\":\"${_type:-tcp}\",\"security\":\"${_security:-none}\"$SECURITY$TRANSPORT}}]}" > /tmp/wing-modern.json
+	printf '%s\n' "{\"inbounds\":[{\"listen\":\"$IN_HOST\",\"port\":$IN_PORT,\"protocol\":\"$IN\",\"settings\":{$IN_SET}}],\"outbounds\":[{\"protocol\":\"$PROTOCOL\",\"settings\":{\"vnext\":[{\"address\":\"$HOST\",\"port\":$PORT,\"users\":[{\"id\":\"$USER\",$USER_CONFIG}]}]},\"streamSettings\":{\"network\":\"${_type:-tcp}\",\"security\":\"${_security:-none}\"$SECURITY$TRANSPORT}}]}" > /tmp/wing-modern.json
 	xray run -test -config /tmp/wing-modern.json || return 1
 	XCMD="xray run -config /tmp/wing-modern.json"
 }
@@ -622,7 +614,10 @@ core_singbox() {
 	tuic) EXTRA="\"uuid\":\"$USER\",\"password\":\"$PASS\"" ;;
 	shadowsocks) EXTRA="\"method\":\"$USER\",\"password\":\"$PASS\"" ;;
 	trojan) EXTRA="\"password\":\"$PASS\"" ;;
-	socks) EXTRA="\"version\":\"5\"" ;;
+	socks)
+		EXTRA="\"version\":\"5\""
+		[ -n "$USER" ] && EXTRA="$EXTRA,\"username\":\"$USER\",\"password\":\"$PASS\""
+		;;
 	esac
 	case $PROTOCOL in
 	shadowsocks|socks) ;;
@@ -669,7 +664,7 @@ core_ssx() {
 		XCMD="sslocal -b 0.0.0.0:$LOCAL_PORT --server-url ss://$USERINFO@$_HOST:$_PORT"
 		[ $RUN_TYPE = redir ] && XCMD="$XCMD --protocol redir"
 	else
-		XCMD="$2-$RUN_TYPE -s $_HOST -p $_PORT -k ${_PASS//%/\\x} -b 0.0.0.0 -l $LOCAL_PORT -m $_USER $3"
+		XCMD="$2-$RUN_TYPE -s $_HOST -p $_PORT -k $_PASS -b 0.0.0.0 -l $LOCAL_PORT -m $_USER $3"
 	fi
 	if [ $1 -le 3 ]; then XCMD="$XCMD -v"; fi
 }
@@ -680,11 +675,13 @@ core_trojan() {
 	is_insecure && VERIFY=false
 	resolve $1
 	[ -z $_PORT ] && _PORT=443
-	echo "{\"run_type\":\"$RUN_TYPE\",\"local_addr\":\"0.0.0.0\",\"local_port\":$LOCAL_PORT,\"remote_addr\":\"$_HOST\",\"remote_port\":$_PORT,\"password\":[\"${_USER//%/\\x}\"],\"log_level\":$1,\"ssl\":{\"verify\":$VERIFY}}" > /tmp/trojan.conf
+	printf '{"run_type":"%s","local_addr":"0.0.0.0","local_port":%s,"remote_addr":"%s","remote_port":%s,"password":["%s"],"log_level":%s,"ssl":{"verify":%s}}\n' \
+		"$RUN_TYPE" "$LOCAL_PORT" "$(json_string "$_HOST")" "$_PORT" "$(json_string "$(url_decode "$_USER")")" "$1" "$VERIFY" > /tmp/trojan.conf
 	XCMD="trojan -c /tmp/trojan.conf"
 }
 
 start() {
+	if [ -f /tmp/wing.pid ] || [ -f /tmp/wing-tun.json ]; then stop || return 1; fi
 	# TUN 需要 root，sudo 不转发中断信号，前台模式无法可靠清理，统一用后台
 	if [ "$_MODE_SEL" = tun ] && [ $1 -lt 2 ]; then
 		echo "TUN runs as root; using background mode (see: wing status)" >&2
@@ -762,6 +759,7 @@ start() {
 		[ -z $_PORT ] && _PORT=1080
 		if [ "$_MODE_SEL" = tun ]; then
 			PROTOCOL=socks PORT=$_PORT HOST=$(json_string "$_HOST")
+			USER=$(json_string "$(url_decode "$_USER")") PASS=$(json_string "$(url_decode "$_PASS")")
 			core_singbox $1 || return 1
 		else
 			[ $_MODE = ROUTER ] && echo "CORE: ipt2socks" || echo "CORE: remote SOCKS5"
@@ -817,10 +815,12 @@ start() {
 	echo "CORE: ${XCMD%% *}"
 	proxy $1 $_PROT 127.0.0.1 1080 || return 1
 
-	if [ $1 -ge 4 ]; then
+	if [ "$1" -ge 4 ]; then
 		$XCMD &
-	elif [ $1 -ge 2 ]; then
+		echo $! >> /tmp/wing.pid
+	elif [ "$1" -ge 2 ]; then
 		nohup $XCMD > /tmp/wing.log 2>&1 &
+		echo $! >> /tmp/wing.pid
 	else
 		echo
 		echo "export WING_URL=\"`make_url`\""
@@ -834,20 +834,20 @@ start() {
 
 	[ "$_MODE_SEL" = tun ] && [ $_OS = MACOS ] || return 0
 	# 等 TUN 地址可用再改系统 DNS，否则改完瞬间解析会失败
-	local N=0
+	local N=0 PID=$!
 	while [ $N -lt 30 ] && ! ifconfig 2>/dev/null | grep -q "inet $_TUN_IP "; do
-		kill -0 $! 2>/dev/null || { echo "Core exited; see: wing status" >&2; stop; return 1; }
-		sleep 0.2; N=$((N+1))
+		kill -0 "$PID" 2>/dev/null || { echo "Core exited; see: wing status" >&2; stop keep_log; return 1; }
+		sleep 0.2; N=$((N + 1))
 	done
-	[ $N -lt 30 ] || { echo "TUN not ready in 6s" >&2; stop; return 1; }
-	tun_dns_set on || { echo "Failed to set system DNS; restoring" >&2; stop; return 1; }
+	[ $N -lt 30 ] || { echo "TUN not ready in 6s" >&2; stop keep_log; return 1; }
+	tun_dns_set on || { echo "Failed to set system DNS; restoring" >&2; stop keep_log; return 1; }
 	echo "DNS: system -> $_TUN_IP (list via node, others ${_TUN_UPSTREAM:-original})"
 }
 
 stop() {
 	# 状态文件存在说明上次由 TUN 接管过系统 DNS，无条件尝试恢复
 	tun_dns_set off
-	if [ $_MODE = ROUTER ] && [ "$_MODE_SEL" != tun ]; then
+	if [ $_MODE = ROUTER ]; then
 		if type nft >/dev/null 2>&1; then nft delete table inet wing 2>/dev/null; fi
 		if type $_FW >/dev/null 2>&1; then
 			local _NFT=
@@ -857,8 +857,15 @@ stop() {
 	else
 		inject -D 2>/dev/null
 	fi
-	killall trojan ssr-local ssr-redir ss-local ss-redir sslocal ssredir ssr-client ipt2socks xray sing-box 2> /dev/null
-	rm -f /tmp/trojan.conf /tmp/ssr.conf /tmp/wing-modern.json /tmp/wing-tun.json /tmp/wing-rule.json /tmp/wing.log /tmp/ipt2socks.log
+	if [ -f /tmp/wing.pid ]; then
+		local PIDS=$(cat /tmp/wing.pid)
+		kill $PIDS 2>/dev/null
+		kill -0 $PIDS 2>/dev/null && { sleep 0.2 2>/dev/null || sleep 1; }
+	else
+		killall trojan ssr-local ssr-redir ss-local ss-redir sslocal ssredir ssr-client ipt2socks xray sing-box 2>/dev/null
+	fi
+	rm -f /tmp/wing.pid /tmp/wing-socks /tmp/trojan.conf /tmp/ssr.conf /tmp/wing-modern.json /tmp/wing-tun.json /tmp/wing-rule.json /tmp/ipt2socks.log
+	[ "$1" = keep_log ] || rm -f /tmp/wing.log
 	if [ $_MODE = ROUTER ]; then
 		dns off
 		/etc/init.d/dnsmasq restart || return 1
@@ -899,6 +906,6 @@ update) update "$2" "$3" "$4" ;;
 -s|status) status "$2" ;;
 -h) usage ;;
 -v) start 0 "$2" ;;
--v0|-v1|-v2|-v3|-v4|-v5) start ${1:2} "$2" ;;
-*) [ -n "$1$WING_URL$_PROT" ] || usage; [ ! -f /tmp/wing.log ] || stop || exit 1; start 5 "$1" ;;
+-v[0-5]) start "${1#-v}" "$2" ;;
+*) [ -n "$1$WING_URL$_PROT" ] || usage; start 5 "$1" ;;
 esac
