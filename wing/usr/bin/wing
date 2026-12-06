@@ -30,15 +30,6 @@ else
 	fi
 fi
 
-if [ $_MODE = ROUTER ]; then
-	if [ "$WING_CHINADNS" = 1 -o ! -f "$_GFW_LIST/gfwlist.conf" ]; then
-		_GFW_LIST=$_GFW_LIST/gfwlist.txt
-	else
-		_GFW_LIST=$_GFW_LIST/gfwlist.conf
-	fi
-	_GFW_LIST=${WING_GFW_LIST:-$_GFW_LIST}
-fi
-
 # 选项：WING_MODE=auto|sys|pac|tun|red|soc   WING_RULE=gfw|chn|all|dir
 # 只有启动校验选项并解析出实际模式；停止、暂停按系统现状撤销，不受参数影响
 case $1 in
@@ -72,8 +63,55 @@ stop|pause|resume|status|-s|update|-h) ;;
 	pac) [ $_MODE != ROUTER ] || { echo "WING_MODE=pac is not for router" >&2; exit 1; } ;;
 	soc) [ $_MODE != ROUTER ] || { echo "WING_MODE=soc is not for router" >&2; exit 1; } ;;
 	esac
+	# 0/1：名单 DNS；2/3：非名单改用指定的国内 DNS。偶数档过滤名单 AAAA。
+	_DNS_CHOICE=${WING_DNS:-0}
+	case $_DNS_CHOICE in
+	0|1|2|3) ;;
+	*) echo "Invalid WING_DNS: $WING_DNS (0|1|2|3)" >&2; exit 1 ;;
+	esac
+	_DNS_FILTER=1
+	case $_DNS_CHOICE in 1|3) _DNS_FILTER=0;; esac
+	_DNS_SERVER=${WING_DNS_SEVER:-223.5.5.5}
+	_DNS_SEL=fwd
+	if [ $_MODE = ROUTER ]; then
+		case $_DNS_CHOICE in
+		0) if type chinadns-ng >/dev/null 2>&1; then _DNS_SEL=flt
+		   else echo "Warning: chinadns-ng unavailable; DNS filtering disabled" >&2; _DNS_FILTER=0; fi ;;
+		2|3) type chinadns-ng >/dev/null 2>&1 || { echo "WING_DNS=$_DNS_CHOICE requires chinadns-ng" >&2; exit 1; }
+		     [ "$_DNS_CHOICE" = 2 ] && _DNS_SEL=blk || _DNS_SEL=all ;;
+		esac
+	fi
 	;;
 esac
+
+# 非启动命令（stop/pause 等）不解析选项，这里给默认值
+[ -n "$_DNS_SEL" ] || _DNS_SEL=fwd
+[ -n "$_DNS_SERVER" ] || _DNS_SERVER=223.5.5.5
+[ -n "$_DNS_CHOICE" ] || _DNS_CHOICE=0
+[ -n "$_DNS_FILTER" ] || _DNS_FILTER=0
+_TUN_IP=${WING_TUN_IP:-172.19.0.1}
+_TUN_UPSTREAM=
+
+if [ $_MODE = ROUTER ]; then
+	type iptables-nft >/dev/null 2>&1 && _FW=iptables-nft || _FW=iptables
+	case $1 in pause|resume|status|-s) nft list set inet wing gfwlist >/dev/null 2>&1 && _NFT=1;; esac
+	if [ "$_NFT" != 1 ] && [ "$_DNS_SEL" != all ] && [ "$_DNS_SEL" != blk ] && type nft >/dev/null 2>&1 && dnsmasq --version 2>/dev/null | grep -Eq '(^| )nftset( |$)' && dnsmasq --version 2>/dev/null | grep -q 'no-ipset'; then
+		_NFT=1
+	fi
+	if [ "$_NFT" != 1 ]; then
+		case $1 in stop|restart) ;; *) type $_FW >/dev/null 2>&1 || { echo "$_FW is required" >&2; exit 1; };; esac
+	fi
+fi
+
+# 全量分流由 chinadns-ng 直接读 TXT；转发模式由 dnsmasq 读带 ipset/nftset 的 CONF
+if [ $_MODE = ROUTER ]; then
+	if { [ "$_DNS_SEL" = fwd ] || [ "$_DNS_SEL" = flt ]; } && [ -f "$_GFW_LIST/gfwlist.conf" ]; then
+		_GFW_LIST=$_GFW_LIST/gfwlist.conf
+	else
+		_GFW_LIST=$_GFW_LIST/gfwlist.txt
+	fi
+fi
+_GFW_LIST=${WING_GFW_LIST:-$_GFW_LIST}
 
 # TUN 需要 root；停止类命令看到 /tmp/wing-tun.json 说明上次是 TUN，一并提权
 if [ "$(id -u)" != 0 ]; then
@@ -81,6 +119,7 @@ if [ "$(id -u)" != 0 ]; then
 	[ "$_MODE_SEL" = tun ] && _ROOT=1
 	[ -f /tmp/wing-tun.json ] && case $1 in stop|pause|resume) _ROOT=1;; esac
 	[ -z "$_ROOT" ] || exec sudo env PATH="$PATH" WING_MODE=tun WING_RULE="${WING_RULE:-gfw}" \
+		WING_DNS="$WING_DNS" WING_DNS_SEVER="${WING_DNS_SEVER:-}" WING_URL="$WING_URL" \
 		WING_NETWORK="$WING_NETWORK" WING_GFW_LIST="$WING_GFW_LIST" "$0" "$@"
 fi
 
@@ -105,62 +144,125 @@ usage() {
 
 dns() {
 	local CONF=$_DNSMASQ_CONF LINE=
+	local DNS_SERVER=${_DNS_SERVER:-223.5.5.5}
 	killall chinadns-ng dns2tcp dns-forwarder 2> /dev/null && sleep 1
 	if [ -d "$CONF" ]; then
 		CONF=$CONF/wing.conf
 		rm -f "$CONF"
 	elif [ -f "$CONF" ]; then
-		sed -i -e '/^server=\/#\/127\.0\.0\.1#5354$/d' -e '/^conf-file=.*gfwlist/d' "$CONF"
+		sed -i.bak -e '/^server=\/#\/127\.0\.0\.1#5354$/d' -e '/^conf-file=.*gfwlist/d' "$CONF" && rm -f "$CONF.bak"
 	fi
 	[ "$1" = off ] && return
 
-	if type chinadns-ng >/dev/null 2>&1; then
-		local DNS_HELP=$(chinadns-ng -h 2>&1)
-		if [ "${_GFW_LIST##*.}" = txt -a "$WING_CHINADNS" = 1 ]; then
-			echo "DNS: dnsmasq + chinadns-ng (ChinaDNS split)"
-			local DNS_FILTER=g
-			case "$DNS_HELP" in *tag:*) DNS_FILTER=tag:gfw;; esac
-			chinadns-ng -b 0.0.0.0 -l 5354 -g "$_GFW_LIST" -d chn -A gfwlist -N $DNS_FILTER -c "${WING_DNS:-223.5.5.5}" -t tcp://8.8.8.8 &
-			LINE="server=/#/127.0.0.1#5354"
-		else
-			echo "DNS: dnsmasq + chinadns-ng (GFW list)"
-			local DNS_FILTER=
-			case "$DNS_HELP" in *--filter-qtype*) DNS_FILTER="--filter-qtype 64,65";; esac
-			chinadns-ng -b 0.0.0.0 -l 5354 -d gfw -N $DNS_FILTER -t tcp://8.8.8.8 &
+	case $_DNS_SEL in
+	all|blk)
+		local HELP QTYPE= NOV6=
+		HELP=$(chinadns-ng -h 2>&1)
+		if [ "$_DNS_SEL" = blk ]; then
+			case "$HELP" in *--filter-qtype*) QTYPE="--filter-qtype 64,65";; *) echo "Warning: HTTPS/SVCB filtering unavailable" >&2;; esac
+			case "$HELP" in *tag:*) NOV6="-N tag:gfw";; *) NOV6="-N g";; esac
 		fi
-	elif type dns2tcp >/dev/null 2>&1; then
-		echo "DNS: dnsmasq + dns2tcp (GFW list)"
-		dns2tcp -L 0.0.0.0#5354 -R 8.8.8.8#53 &
-	elif type dns-forwarder >/dev/null 2>&1; then
-		echo "DNS: dnsmasq + dns-forwarder (GFW list)"
-		dns-forwarder -p 5354 &
-	else
-		echo "Error: no DNS forwarder found (chinadns-ng, dns2tcp or dns-forwarder required)" >&2
-		return 1
-	fi
+		echo "DNS: chinadns-ng (full, $_DNS_SEL)"
+		chinadns-ng -b 0.0.0.0 -l 5354 -g "$_GFW_LIST" -d chn -A gfwlist $NOV6 $QTYPE \
+			-c "$DNS_SERVER" -t tcp://8.8.8.8 &
+		LINE="server=/#/127.0.0.1#5354"
+		;;
+	fwd|flt)
+		# 只把名单域名转发到 5354，其余由 dnsmasq 按 CONF 处理；不干预 IPv6 和 QUIC
+		# 集合由 dnsmasq 按 CONF 的 ipset/nftset 写入，chinadns-ng 只管解析
+		if type chinadns-ng >/dev/null 2>&1; then
+			echo "DNS: dnsmasq + chinadns-ng (GFW list)"
+			local QTYPE= NOV6=
+			if [ "$_DNS_SEL" = flt ]; then
+				local HELP=$(chinadns-ng -h 2>&1)
+				case "$HELP" in *--filter-qtype*) QTYPE="--filter-qtype 64,65";; *) echo "Warning: HTTPS/SVCB filtering unavailable" >&2;; esac
+				case "$HELP" in *tag:*) NOV6=tag:gfw;; *) NOV6=g;; esac
+				NOV6="-N $NOV6"
+			fi
+			chinadns-ng -b 0.0.0.0 -l 5354 -d gfw $NOV6 $QTYPE -t tcp://8.8.8.8 &
+		elif type dns2tcp >/dev/null 2>&1; then
+			echo "DNS: dnsmasq + dns2tcp (GFW list)"
+			dns2tcp -L 0.0.0.0#5354 -R 8.8.8.8#53 &
+		elif type dns-forwarder >/dev/null 2>&1; then
+			echo "DNS: dnsmasq + dns-forwarder (GFW list)"
+			dns-forwarder -b 0.0.0.0 -p 5354 -s 8.8.8.8:53 &
+		else
+			echo "WING_DNS=fwd requires chinadns-ng, dns2tcp or dns-forwarder" >&2
+			return 1
+		fi
+		;;
+	esac
+
 	if [ -z "$LINE" ]; then
-		if [ "${_GFW_LIST##*.}" = txt ]; then
-			local GFW_CONF="${_GFW_LIST%.txt}.conf"
-			if [ ! -f "$GFW_CONF" -o "$_GFW_LIST" -nt "$GFW_CONF" ]; then
+		local LIST=$_GFW_LIST
+		if [ "${LIST##*.}" = txt ]; then
+			local GFW_CONF="${LIST%.txt}.conf"
+			if [ ! -f "$GFW_CONF" -o "$LIST" -nt "$GFW_CONF" ]; then
 				if [ "$_NFT" = 1 ]; then
-					(sed -e 's_^_server=/_' -e 's_$_/127.0.0.1#5354_' "$_GFW_LIST" &&
-					 sed -e 's_^_nftset=/_' -e 's_$_/4#inet#wing#gfwlist_' "$_GFW_LIST") > "$GFW_CONF"
+					(sed -e 's_^_server=/_' -e 's_$_/127.0.0.1#5354_' "$LIST" &&
+					 sed -e 's_^_nftset=/_' -e 's_$_/4#inet#wing#gfwlist_' "$LIST") > "$GFW_CONF"
 				else
-					(sed -e 's_^_server=/_' -e 's_$_/127.0.0.1#5354_' "$_GFW_LIST" &&
-					 sed -e 's_^_ipset=/_' -e 's_$_/gfwlist_' "$_GFW_LIST") > "$GFW_CONF"
+					(sed -e 's_^_server=/_' -e 's_$_/127.0.0.1#5354_' "$LIST" &&
+					 sed -e 's_^_ipset=/_' -e 's_$_/gfwlist_' "$LIST") > "$GFW_CONF"
 				fi
 			fi
-			_GFW_LIST="$GFW_CONF"
-			[ $_OS = OPENWRT ] && ! grep -Fq "$_GFW_LIST" /etc/init.d/dnsmasq && sed -i "s#procd_add_jail_mount /etc/passwd#procd_add_jail_mount $_GFW_LIST /etc/passwd#" /etc/init.d/dnsmasq
+			LIST="$GFW_CONF"
+			[ $_OS = OPENWRT ] && ! grep -Fq "$LIST" /etc/init.d/dnsmasq && sed -i "s#procd_add_jail_mount /etc/passwd#procd_add_jail_mount $LIST /etc/passwd#" /etc/init.d/dnsmasq
 		fi
-		if [ "$_NFT" = 1 ] && grep -q '^ipset=/' "$_GFW_LIST" 2>/dev/null; then
-			sed -i 's|^ipset=/\(.*\)/gfwlist$|nftset=/\1/4#inet#wing#gfwlist|' "$_GFW_LIST"
-		elif [ "$_NFT" != 1 ] && grep -q '^nftset=/' "$_GFW_LIST" 2>/dev/null; then
-			sed -i 's|^nftset=/\(.*\)/4#inet#wing#gfwlist$|ipset=/\1/gfwlist|' "$_GFW_LIST"
+		if [ "$_NFT" = 1 ] && grep -q '^ipset=/' "$LIST" 2>/dev/null; then
+			sed -i 's|^ipset=/\(.*\)/gfwlist$|nftset=/\1/4#inet#wing#gfwlist|' "$LIST"
+		elif [ "$_NFT" != 1 ] && grep -q '^nftset=/' "$LIST" 2>/dev/null; then
+			sed -i 's|^nftset=/\(.*\)/4#inet#wing#gfwlist$|ipset=/\1/gfwlist|' "$LIST"
 		fi
+		LINE="conf-file=$LIST"
 	fi
-	echo "${LINE:-conf-file=$_GFW_LIST}" >> "$CONF"
+	echo "$LINE" >> "$CONF"
 	/etc/init.d/dnsmasq restart
+}
+
+# TUN 接管系统 DNS：指向 TUN 地址，退出时恢复；状态文件记录服务名、原值和 TUN 地址
+_TUN_STATE=/tmp/wing-tun.state
+
+mac_network() {
+	[ -n "$WING_NETWORK" ] && return 0
+	local SDEV=`route -n get default 2>/dev/null | awk '/interface:/ {print $2; exit}'`
+	WING_NETWORK=`networksetup -listnetworkserviceorder | awk -v dev="$SDEV" \
+	 '/^\([0-9]+\) / { name = $0; sub(/^\([0-9]+\) /, "", name) }
+	  /Device: / {
+	      device = $0; sub(/^.*Device: /, "", device); sub(/\).*$/, "", device)
+	      if (device == dev && name !~ /^\*/) { print name; exit }
+	  }'`
+	[ -n "$WING_NETWORK" ]
+}
+
+# 输出网络服务的当前 DNS，自动获取输出 Empty
+mac_dns() {
+	local D=`networksetup -getdnsservers "$1" 2>/dev/null | tr '\n' ' '`
+	case $D in *"There aren't any"*) echo Empty;; *) echo "${D% }";; esac
+}
+
+mac_dns_set() {
+	networksetup -setdnsservers "$1" $2 >/dev/null 2>&1 || return 1
+	dscacheutil -flushcache 2>/dev/null
+	killall -HUP mDNSResponder 2>/dev/null
+}
+
+# 记录网络服务、原 DNS、TUN 地址，供 apply/restore 使用
+tun_dns_save() {
+	mac_network || return 1
+	printf '%s\n%s\n%s\n' "$WING_NETWORK" "`mac_dns "$WING_NETWORK"`" "$1" > "$_TUN_STATE"
+}
+
+# 切换到 TUN 地址；stop 时切回原值。只在当前值仍是 TUN 地址时恢复，用户手改则保留
+tun_dns_set() {
+	local NET BAK TUN_IP
+	{ read -r NET; read -r BAK; read -r TUN_IP; } < "$_TUN_STATE" 2>/dev/null || return 1
+	if [ "$1" = off ]; then
+		[ "`mac_dns "$NET"`" = "$TUN_IP" ] && mac_dns_set "$NET" "$BAK"
+		rm -f "$_TUN_STATE"
+		return 0
+	fi
+	[ "`mac_dns "$NET"`" = "$TUN_IP" ] || mac_dns_set "$NET" "$TUN_IP"
 }
 
 install_pac() {
@@ -209,10 +311,8 @@ update() {
 	fi
 	rm -f $TARGET $_GFW_TMP
 
-	if [ $_MODE = ROUTER -a "$_GFW_LIST" = "$ACTIVE_LIST" ]; then
-		local CONF=$_DNSMASQ_CONF
-		[ -d "$CONF" ] && CONF=$CONF/wing.conf
-		grep -Eq '^(server=/#/127\.0\.0\.1#5354|conf-file=.*gfwlist)' "$CONF" 2>/dev/null && dns on
+	if [ $_MODE = ROUTER ] && [ "$_GFW_LIST" = "$ACTIVE_LIST" ] && [ -z "$2" ]; then
+		echo "Restart Wing to apply the updated list."
 	fi
 	return 0
 }
@@ -287,7 +387,6 @@ decode_b64() {
 # 从 PAC、TXT 或 dnsmasq CONF 提取域名，生成 sing-box 规则集；TUN 模式使用
 tun_rules() {
 	local OUT=/tmp/wing-rule.json DOMAINS
-	[ -f "$OUT" ] && [ "$OUT" -nt "$_GFW_LIST" ] && return 0
 	DOMAINS=$(grep -ohE '[a-z0-9_]([a-z0-9_-]*\.)+[a-z]{2,}' "$_GFW_LIST" 2>/dev/null |
 		sort -u | sed -e 's/.*/"&"/' | paste -sd, -) && [ -n "$DOMAINS" ] || return 1
 	printf '{"version":1,"rules":[{"domain_suffix":[%s]}]}\n' "$DOMAINS" > "$OUT"
@@ -338,17 +437,9 @@ inject() {
 			$_FW $ACTION FORWARD -p udp --dport 443 -m set --match-set gfwlist dst -j REJECT --reject-with icmp-port-unreachable
 		fi
 	elif [ $_OS = MACOS ]; then
-		local SDEV PAC_URL= SOCKS_HOST=
-		if [ -z "$WING_NETWORK" ] && [ "$_MODE_SEL" != "soc" ]; then
-			SDEV=`route -n get default 2> /dev/null | awk '/interface:/ {print $2; exit}'`
-			WING_NETWORK=`networksetup -listnetworkserviceorder | awk -v dev="$SDEV" \
-			 '/^\([0-9]+\) / { name = $0; sub(/^\([0-9]+\) /, "", name) }
-			  /Device: / {
-			      device = $0; sub(/^.*Device: /, "", device); sub(/\).*$/, "", device)
-			      if (device == dev && name !~ /^\*/) { print name; exit }
-			  }'`
-			[ -z "$WING_NETWORK" ] && echo "Could not find valid network" && exit 2
-		fi
+		local PAC_URL= SOCKS_HOST=
+		# soc 不碰系统设置，不需要网络服务
+		[ "$_MODE_SEL" = soc ] || mac_network || { echo "Could not find valid network" >&2; exit 2; }
 		if [ -n "$WING_NETWORK" ]; then
 			PAC_URL=`networksetup -getautoproxyurl "$WING_NETWORK" 2>/dev/null | awk '/^URL:/ {print $2}'`
 			SOCKS_HOST=`networksetup -getsocksfirewallproxy "$WING_NETWORK" 2>/dev/null | awk '/^Server:/ {print $2}'`
@@ -504,7 +595,14 @@ core_singbox() {
 	local EXTRA TLS= TRANSPORT= TUN=
 	if [ "$_MODE_SEL" = tun ]; then
 		prepare "$_HOST" "$_PORT" >/dev/null || return 1
-		TUN=',"dns":{"servers":[{"type":"https","tag":"remote","server":"1.1.1.1","detour":"proxy"},{"type":"udp","tag":"local","server":"223.5.5.5"}],"rules":[{"rule_set":"gfw","server":"remote"}],"final":"local"}'
+		# 名单走代理可信 DNS；其余用原网络 DNS（0/1）或指定国内 DNS（2/3）
+		local UPSTREAM=${_DNS_SERVER:-223.5.5.5}
+		[ -n "$_TUN_UPSTREAM" ] && UPSTREAM=$_TUN_UPSTREAM
+		local FILTER=
+		[ "$_DNS_FILTER" = 1 ] &&
+			FILTER='"rules":[{"rule_set":"gfw","query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"},'
+		[ -z "$FILTER" ] && FILTER='"rules":['
+		TUN=',"dns":{"servers":[{"type":"https","tag":"remote","server":"1.1.1.1","detour":"proxy"},{"type":"udp","tag":"local","server":"'"$UPSTREAM"'"}],'"$FILTER"'{"rule_set":"gfw","server":"remote"}],"final":"local"}'
 		TUN="$TUN"',"route":{"auto_detect_interface":true,"default_domain_resolver":{"server":"local"},"rule_set":[{"type":"local","tag":"gfw","format":"source","path":"/tmp/wing-rule.json"}],"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"},{"ip_is_private":true,"outbound":"direct"},{"rule_set":"gfw","outbound":"proxy"}],"final":"direct"}'
 	fi
 	case $PROTOCOL in
@@ -523,7 +621,7 @@ core_singbox() {
 	case $PROTOCOL in
 	shadowsocks|socks) ;;
 	*)
-		{ [ $PROTOCOL = trojan ] || [ "${_security:-none}" != none ]; } && {
+		{ [ $PROTOCOL != vmess ] && [ $PROTOCOL != vless ] || [ "${_security:-none}" != none ]; } && {
 			TLS=",\"tls\":{\"enabled\":true,\"server_name\":\"$SNI\",\"insecure\":true"
 			[ "$_security" = reality ] && TLS="$TLS,\"utls\":{\"enabled\":true,\"fingerprint\":\"$(json_string "${_fp:-chrome}")\"},\"reality\":{\"enabled\":true,\"public_key\":\"$(json_string "$_pbk")\",\"short_id\":\"$(json_string "$_sid")\"}"
 			TLS="$TLS}"
@@ -535,7 +633,7 @@ core_singbox() {
 	grpc) { [ $PROTOCOL = vless ] || [ $PROTOCOL = vmess ]; } && TRANSPORT=",\"transport\":{\"type\":\"grpc\",\"service_name\":\"$(json_string "$(url_decode "$_serviceName")")\"}" ;;
 	esac
 	if [ "$_MODE_SEL" = tun ]; then
-		printf '%s\n' "{\"log\":{\"level\":\"warn\"},\"inbounds\":[{\"type\":\"tun\",\"tag\":\"tun\",\"address\":[\"172.19.0.1/30\"],\"auto_route\":true,\"strict_route\":true}],\"outbounds\":[{\"type\":\"$PROTOCOL\",\"tag\":\"proxy\",\"server\":\"$HOST\",\"server_port\":$PORT,$EXTRA$TLS$TRANSPORT},{\"type\":\"direct\",\"tag\":\"direct\"}]$TUN}" > /tmp/wing-tun.json
+		printf '%s\n' "{\"log\":{\"level\":\"warn\"},\"inbounds\":[{\"type\":\"tun\",\"tag\":\"tun\",\"address\":[\"$_TUN_IP/30\"],\"dns_address\":[\"$_TUN_IP\"],\"auto_route\":true,\"strict_route\":true}],\"outbounds\":[{\"type\":\"$PROTOCOL\",\"tag\":\"proxy\",\"server\":\"$HOST\",\"server_port\":$PORT,$EXTRA$TLS$TRANSPORT},{\"type\":\"direct\",\"tag\":\"direct\"}]$TUN}" > /tmp/wing-tun.json
 		sing-box check -c /tmp/wing-tun.json || return 1
 		XCMD="sing-box run -c /tmp/wing-tun.json"
 		return 0
@@ -580,11 +678,27 @@ core_trojan() {
 }
 
 start() {
+	# TUN 需要 root，sudo 不转发中断信号，前台模式无法可靠清理，统一用后台
+	if [ "$_MODE_SEL" = tun ] && [ $1 -lt 2 ]; then
+		echo "TUN runs as root; using background mode (see: wing status)" >&2
+		set -- 2 "$2"
+	fi
 	if [ ! -z "$2" ]; then
 		parse_url $2
 	elif [ -z $_PROT ]; then
 		[ -z $WING_URL ] && usage
 		parse_url $WING_URL
+	fi
+
+	# 接管系统 DNS 前记录原值；0/1 的上游沿用原 DNS，自动获取时取网关
+	if [ "$_MODE_SEL" = tun ] && [ $_OS = MACOS ] && tun_dns_save "$_TUN_IP"; then
+		case $_DNS_CHOICE in
+		0|1) local BAK=`sed -n 2p "$_TUN_STATE"`
+		     [ "$BAK" = Empty ] || _TUN_UPSTREAM=${BAK%% *}
+		     [ -n "$_TUN_UPSTREAM" ] || _TUN_UPSTREAM=`route -n get default 2>/dev/null |
+		         awk '/gateway:/ {print $2; exit}'` ;;
+		*) _TUN_UPSTREAM=$_DNS_SERVER ;;
+		esac
 	fi
 
 	case $_PROT in
@@ -604,6 +718,7 @@ start() {
 		fi
 		;;
 	ssr*)
+		[ "$_MODE_SEL" != tun ] || { echo "SSR is not supported in TUN mode" >&2; return 1; }
 		if [ -z $_USER ]; then
 			parse_uri `decode_b64 $_HOST`
 			split_str _PORT _TEXT : $_PORT
@@ -707,10 +822,24 @@ start() {
 		echo
 		$XCMD
 		stop
+		return
 	fi
+
+	[ "$_MODE_SEL" = tun ] && [ $_OS = MACOS ] || return 0
+	# 等 TUN 地址可用再改系统 DNS，否则改完瞬间解析会失败
+	local N=0
+	while [ $N -lt 30 ] && ! ifconfig 2>/dev/null | grep -q "inet $_TUN_IP "; do
+		kill -0 $! 2>/dev/null || { echo "Core exited; see: wing status" >&2; stop; return 1; }
+		sleep 0.2; N=$((N+1))
+	done
+	[ $N -lt 30 ] || { echo "TUN not ready in 6s" >&2; stop; return 1; }
+	tun_dns_set on || { echo "Failed to set system DNS; restoring" >&2; stop; return 1; }
+	echo "DNS: system -> $_TUN_IP (list via node, others ${_TUN_UPSTREAM:-original})"
 }
 
 stop() {
+	# 状态文件存在说明上次由 TUN 接管过系统 DNS，无条件尝试恢复
+	tun_dns_set off
 	if [ $_MODE = ROUTER ] && [ "$_MODE_SEL" != tun ]; then
 		if type nft >/dev/null 2>&1; then nft delete table inet wing 2>/dev/null; fi
 		if type $_FW >/dev/null 2>&1; then
@@ -751,22 +880,13 @@ status() {
 	esac
 }
 
-if [ $_MODE = ROUTER ]; then
-	type iptables-nft >/dev/null 2>&1 && _FW=iptables-nft || _FW=iptables
-	if [ "$WING_CHINADNS" != 1 ] && type nft >/dev/null 2>&1 && dnsmasq --version 2>/dev/null | grep -Eq '(^| )nftset( |$)' && dnsmasq --version 2>/dev/null | grep -q 'no-ipset'; then
-		_NFT=1
-	else
-		case $1 in stop|restart) ;; *) type $_FW >/dev/null 2>&1 || { echo "$_FW is required" >&2; exit 1; };; esac
-	fi
-fi
-
 case $1 in
 start) start 5 "$2" ;;
 stop) stop ;;
 restart) stop && start 5 "$2" ;;
-pause) [ "$_MODE_SEL" != tun ] || { echo "WING_MODE=tun has no pause; use stop" >&2; exit 1; }
+pause) [ ! -f /tmp/wing-tun.json ] || { echo "WING_MODE=tun has no pause; use stop" >&2; exit 1; }
 	inject -D && { [ $_OS = LINUX ] || echo "Proxy paused"; } ;;
-resume) [ "$_MODE_SEL" != tun ] || { echo "WING_MODE=tun has no resume; use start" >&2; exit 1; }
+resume) [ ! -f /tmp/wing-tun.json ] || { echo "WING_MODE=tun has no resume; use start" >&2; exit 1; }
 	resume && { [ $_OS = LINUX ] || echo "Proxy resumed"; } ;;
 update) update "$2" "$3" "$4" ;;
 -s|status) status "$2" ;;
