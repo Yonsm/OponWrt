@@ -1,6 +1,6 @@
 # Wing
 
-Wing 是单实例代理脚本：路由器按域名名单分流 IPv4 TCP；macOS 使用系统 PAC 或 SOCKS 代理；Linux 输出 SOCKS 环境变量。脚本使用设备上已有的客户端，不负责安装依赖、开机自启或进程守护。
+Wing 是单实例代理脚本：路由器按域名名单分流 IPv4 TCP；macOS 可设置系统 PAC / 系统 SOCKS 代理，或仅输出 SOCKS 环境变量；Linux 输出 SOCKS 环境变量。脚本使用设备上已有的客户端，不负责安装依赖、开机自启或进程守护。
 
 ## 支持与选择
 
@@ -94,8 +94,20 @@ uci commit firewall
 
 Linux 需要 Bash。VMess 另需 `jq` 或 `jsonfilter`。按实际需要安装上述客户端，程序须在 `PATH` 中；路由器专用的 `ipt2socks`、dnsmasq 和防火墙模块不用于桌面模式。
 
-- macOS 默认使用系统 PAC，需有 HTTP 服务将 `/Library/WebServer/Documents/gfwlist.pac` 提供为本机 `http://127.0.0.1/gfwlist.pac`。`WING_NETWORK` 可指定网络服务；`WING_PAC=0` 改为系统 SOCKS 代理。
-- Linux 默认只输出 `ALL_PROXY` 设置，不能替父 shell 修改环境；`WING_PAC=1` 会在当前目录生成 PAC，需应用自行加载。
+- macOS 和 Linux 由 `WING_MODE` 决定接管方式，由 `WING_RULE` 决定哪些流量走代理，见下表。`WING_NETWORK` 可指定网络服务。
+- Linux 不能替父 shell 修改环境，`soc` 只输出 `ALL_PROXY` 设置；`pac` 会在当前目录生成 PAC，需应用自行加载。
+
+| `WING_MODE` | 路由器 | macOS | Linux |
+| --- | --- | --- | --- |
+| `auto`（默认，留空同此） | `tun` | `pac` | `soc` |
+| `sys` | 报错 | 设置系统 SOCKS 代理 | 报错 |
+| `pac` | 报错 | 设置系统 PAC，需有 HTTP 服务将 `/Library/WebServer/Documents/gfwlist.pac` 提供为本机 `http://127.0.0.1/gfwlist.pac` | 在当前目录生成 `gfwlist.pac` |
+| `tun` | 现有 redirect 接管 | 报错：未实现 | 报错：未实现 |
+| `soc` | 报错 | 只输出 `ALL_PROXY` 设置 | 只输出 `ALL_PROXY` 设置 |
+
+`WING_RULE` 取值 `gfw`（默认，留空同此）、`chn`、`all`、`dir`；目前只实现 `gfw`，其余会报错退出。路由器的接管方式由平台固定，只有桌面模式受 `WING_MODE` 控制。
+
+macOS 的 `pause` / `resume` / `stop` 会先查系统现状，只撤销 PAC URL 为 `http://127.0.0.1/gfwlist.pac` 或 SOCKS 服务器为 `127.0.0.1` 的设置，不会关闭其他程序设置的代理，也不必重复提供启动时的 `WING_MODE`。
 
 ## 运行和分流规则
 
@@ -106,7 +118,7 @@ Linux 需要 Bash。VMess 另需 `jq` 或 `jsonfilter`。按实际需要安装�
 | OpenWrt | `/etc/gfwlist.conf` 存在时优先使用，否则使用 `/etc/gfwlist.txt` |
 | 小米原厂模式 | `/data/wing/gfwlist.conf` 存在时优先使用，否则使用 `/data/wing/gfwlist.txt` |
 | macOS | `/Library/WebServer/Documents/gfwlist.pac` |
-| Linux | 默认不生成名单；启用 PAC 时使用当前目录的 `gfwlist.pac` |
+| Linux | 默认不生成名单；`pac` 模式使用当前目录的 `gfwlist.pac` |
 
 路由器可用 `WING_GFW_LIST` 指定名单。TXT 模式默认转换为同目录 CONF，由 dnsmasq 将名单查询转发到本机 5354，并把结果加入 ipset / nftset；CONF 也可直接提供。自定义 CONF 的完整路径必须包含 `gfwlist`，TXT 自动生成的 CONF 路径也一样，否则停止时无法清理 DNS 引用。`WING_CHINADNS=1` 改用 TXT 和 chinadns-ng 全量 DNS 分流，普通域名使用 `WING_DNS`，默认 `223.5.5.5`；该设置同时使脚本选择 iptables / ipset 路径。`WING_DNS` 不应指向路由器本机 DNS，以免循环。
 
