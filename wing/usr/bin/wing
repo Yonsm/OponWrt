@@ -570,14 +570,19 @@ json_string() {
 	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk 'BEGIN { ORS="" } NR>1 { printf "\\n" } { gsub(/\r/, "\\r"); gsub(/\t/, "\\t"); printf "%s", $0 }'
 }
 
+is_insecure() {
+	[ "$_allowInsecure" = 1 ] || [ "$_allow_insecure" = 1 ] || [ "$_insecure" = 1 ]
+}
+
 core_xray() {
 	case $PROTOCOL in vmess|vless) ;; *) return 1;; esac
 	type xray >/dev/null 2>&1 || return 1
-	local IN=socks SECURITY= TRANSPORT= USER_CONFIG="\"encryption\":\"none\",\"flow\":\"$(json_string "$_flow")\""
+	local IN=socks SECURITY= TRANSPORT= INSEC= USER_CONFIG="\"encryption\":\"none\",\"flow\":\"$(json_string "$_flow")\""
 	[ $PROTOCOL = vmess ] && USER_CONFIG="\"alterId\":${_aid:-0},\"security\":\"$(json_string "${_scy:-auto}")\""
 	[ $RUN_MODE = ROUTER-redir ] && IN=dokodemo-door
+	is_insecure && INSEC=',"allowInsecure":true'
 	case $_security in
-	tls) SECURITY=",\"tlsSettings\":{\"serverName\":\"$SNI\"}" ;;
+	tls) SECURITY=",\"tlsSettings\":{\"serverName\":\"$SNI\"$INSEC}" ;;
 	reality) SECURITY=",\"realitySettings\":{\"serverName\":\"$SNI\",\"publicKey\":\"$(json_string "$_pbk")\",\"shortId\":\"$(json_string "$_sid")\",\"fingerprint\":\"$(json_string "${_fp:-chrome}")\"}" ;;
 	esac
 	case $_type in
@@ -592,7 +597,8 @@ core_xray() {
 
 core_singbox() {
 	type sing-box >/dev/null 2>&1 || return 1
-	local EXTRA TLS= TRANSPORT= TUN=
+	local EXTRA TLS= TRANSPORT= TUN= INSEC=
+	is_insecure && INSEC=',"insecure":true'
 	if [ "$_MODE_SEL" = tun ]; then
 		prepare "$_HOST" "$_PORT" >/dev/null || return 1
 		# 名单走代理可信 DNS；其余用原网络 DNS（0/1）或指定国内 DNS（2/3）
@@ -622,7 +628,7 @@ core_singbox() {
 	shadowsocks|socks) ;;
 	*)
 		{ [ $PROTOCOL != vmess ] && [ $PROTOCOL != vless ] || [ "${_security:-none}" != none ]; } && {
-			TLS=",\"tls\":{\"enabled\":true,\"server_name\":\"$SNI\",\"insecure\":true"
+			TLS=",\"tls\":{\"enabled\":true,\"server_name\":\"$SNI\"$INSEC"
 			[ "$_security" = reality ] && TLS="$TLS,\"utls\":{\"enabled\":true,\"fingerprint\":\"$(json_string "${_fp:-chrome}")\"},\"reality\":{\"enabled\":true,\"public_key\":\"$(json_string "$_pbk")\",\"short_id\":\"$(json_string "$_sid")\"}"
 			TLS="$TLS}"
 		}
@@ -669,11 +675,12 @@ core_ssx() {
 }
 
 core_trojan() {
-	local RUN_TYPE=client LOCAL_PORT=1080
+	local RUN_TYPE=client LOCAL_PORT=1080 VERIFY=true
 	[ $RUN_MODE = ROUTER-redir ] && { RUN_TYPE=nat; LOCAL_PORT=1088; }
+	is_insecure && VERIFY=false
 	resolve $1
 	[ -z $_PORT ] && _PORT=443
-	echo "{\"run_type\":\"$RUN_TYPE\",\"local_addr\":\"0.0.0.0\",\"local_port\":$LOCAL_PORT,\"remote_addr\":\"$_HOST\",\"remote_port\":$_PORT,\"password\":[\"${_USER//%/\\x}\"],\"log_level\":$1,\"ssl\":{\"verify\":false}}" > /tmp/trojan.conf
+	echo "{\"run_type\":\"$RUN_TYPE\",\"local_addr\":\"0.0.0.0\",\"local_port\":$LOCAL_PORT,\"remote_addr\":\"$_HOST\",\"remote_port\":$_PORT,\"password\":[\"${_USER//%/\\x}\"],\"log_level\":$1,\"ssl\":{\"verify\":$VERIFY}}" > /tmp/trojan.conf
 	XCMD="trojan -c /tmp/trojan.conf"
 }
 
