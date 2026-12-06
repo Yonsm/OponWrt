@@ -89,6 +89,8 @@ esac
 [ -n "$_DNS_FILTER" ] || _DNS_FILTER=0
 _TUN_IP=${WING_TUN_IP:-172.19.0.1}
 _TUN_UPSTREAM=
+_TG_V4="91.105.192.0/23 91.108.4.0/22 91.108.8.0/21 91.108.16.0/21 91.108.56.0/22 149.154.160.0/20 185.76.151.0/24"
+_TG_V6="2001:67c:4e8::/48 2001:b28:f23c::/47 2001:b28:f23f::/48 2a0a:f280::/32"
 
 if [ $_MODE = ROUTER ]; then
 	type iptables-nft >/dev/null 2>&1 && _FW=iptables-nft || _FW=iptables
@@ -497,16 +499,14 @@ proxy() {
 		esac
 
 		if [ "$_NFT" = 1 ]; then
-			nft add table inet wing
-			nft add set inet wing gfwlist '{ type ipv4_addr; flags interval; }'
-			nft add element inet wing gfwlist '{ 8.8.8.8, 91.108.56.110, 140.82.114.26, 149.154.165.96, 149.154.167.151 }'
+			nft -f - <<EOF
+add table inet wing
+add set inet wing gfwlist { type ipv4_addr; flags interval; }
+add element inet wing gfwlist { 8.8.8.8, 140.82.114.26, $(printf '%s' "$_TG_V4" | tr ' ' ,) }
+EOF
 		else
-			ipset create gfwlist iphash
-			ipset add gfwlist 8.8.8.8
-			ipset add gfwlist 91.108.56.110
-			ipset add gfwlist 140.82.114.26
-			ipset add gfwlist 149.154.165.96
-			ipset add gfwlist 149.154.167.151
+			ipset create gfwlist nethash
+			for IP in 8.8.8.8 140.82.114.26 $_TG_V4; do ipset add gfwlist $IP; done
 		fi
 		if ! dns on; then
 			[ "$_NFT" = 1 ] && nft delete table inet wing 2>/dev/null || ipset destroy gfwlist 2>/dev/null
@@ -601,7 +601,8 @@ core_singbox() {
 			FILTER='"rules":[{"rule_set":"gfw","query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"},'
 		[ -z "$FILTER" ] && FILTER='"rules":['
 		TUN=',"dns":{"servers":[{"type":"https","tag":"remote","server":"1.1.1.1","detour":"proxy"},{"type":"udp","tag":"local","server":"'"$UPSTREAM"'"}],'"$FILTER"'{"rule_set":"gfw","server":"remote"}],"final":"local"}'
-		TUN="$TUN"',"route":{"auto_detect_interface":true,"default_domain_resolver":{"server":"local"},"rule_set":[{"type":"local","tag":"gfw","format":"source","path":"/tmp/wing-rule.json"}],"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"},{"ip_is_private":true,"outbound":"direct"},{"rule_set":"gfw","outbound":"proxy"}],"final":"direct"}'
+		local TG=$(printf '"%s",' $_TG_V4 $_TG_V6)
+		TUN="$TUN"',"route":{"auto_detect_interface":true,"default_domain_resolver":{"server":"local"},"rule_set":[{"type":"local","tag":"gfw","format":"source","path":"/tmp/wing-rule.json"}],"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"},{"ip_is_private":true,"outbound":"direct"},{"ip_cidr":['"${TG%,}"'],"outbound":"proxy"},{"rule_set":"gfw","outbound":"proxy"}],"final":"direct"}'
 	fi
 	case $PROTOCOL in
 	vmess) EXTRA="\"uuid\":\"$USER\",\"alter_id\":${_aid:-0},\"security\":\"$(json_string "${_scy:-auto}")\"" ;;
