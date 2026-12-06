@@ -1,12 +1,12 @@
 # Wing
 
-Wing 是单实例代理脚本：路由器按域名名单分流 IPv4 TCP；macOS 可设置系统 PAC / 系统 SOCKS 代理，或仅输出 SOCKS 环境变量；Linux 输出 SOCKS 环境变量。脚本使用设备上已有的客户端，不负责安装依赖、开机自启或进程守护。
+Wing 是单实例代理脚本：按域名名单分流流量，接管方式可选 TUN、redir、系统 PAC / SOCKS 或仅输出 SOCKS 环境变量。脚本使用设备上已有的客户端，不负责安装依赖、开机自启或进程守护。
 
 ## 支持与选择
 
 | 协议 | 客户端及选择规则 | 建议 |
 | --- | --- | --- |
-| SS | 脚本先检查 Shadowsocks Rust 的 `sslocal`，否则使用 `ss-local` / `ss-redir`；本地模式缺少上述客户端时可回退 `ssr-client`，路由器缺少 SS 客户端时尝试 `ssr-redir` | 通用选择，建议使用 AEAD 加密 |
+| SS | 脚本先检查 Shadowsocks Rust 的 `sslocal`，否则使用 `ss-local` / `ss-redir`；本地模式缺少上述客户端时可回退 `ssr-client`，路由器缺少 SS 客户端时尝试 `ssr-redir`；`tun` 模式由 sing-box 出站 | 通用选择，建议使用 AEAD 加密 |
 | SSR | 本地模式先检查 `ssr-client`，否则使用 `ssr-local`；路由器使用 `ssr-redir` | 兼容旧节点时使用 |
 | Trojan | `trojan` | 已有 Trojan 节点时使用 |
 | VMess、VLESS | sing-box 或 Xray；VLESS Reality 优先 Xray，其余优先 sing-box，配置检查失败会尝试另一个 | 新节点优先考虑 VLESS；VMess 用于兼容已有节点 |
@@ -90,22 +90,30 @@ uci commit firewall
 
 使用 APK 包管理器的固件不能直接套用上述 OpenWrt `opkg` 命令。
 
-## macOS 和 Linux 依赖
+## 桌面依赖
 
-Linux 需要 Bash。VMess 另需 `jq` 或 `jsonfilter`。按实际需要安装上述客户端，程序须在 `PATH` 中；路由器专用的 `ipt2socks`、dnsmasq 和防火墙模块不用于桌面模式。
+Linux 需要 Bash。VMess 另需 `jq` 或 `jsonfilter`。客户端须在 `PATH` 中；`tun` 模式另需 sing-box 和 `sudo` 权限。路由器专用的 `ipt2socks`、dnsmasq 和防火墙模块不用于桌面模式。
 
-- macOS 和 Linux 由 `WING_MODE` 决定接管方式，由 `WING_RULE` 决定哪些流量走代理，见下表。`WING_NETWORK` 可指定网络服务。
-- Linux 不能替父 shell 修改环境，`soc` 只输出 `ALL_PROXY` 设置；`pac` 会在当前目录生成 PAC，需应用自行加载。
+## 接管方式和分流
 
-| `WING_MODE` | 路由器 | macOS | Linux |
-| --- | --- | --- | --- |
-| `auto`（默认，留空同此） | `tun` | `pac` | `soc` |
-| `sys` | 报错 | 设置系统 SOCKS 代理 | 报错 |
-| `pac` | 报错 | 设置系统 PAC，需有 HTTP 服务将 `/Library/WebServer/Documents/gfwlist.pac` 提供为本机 `http://127.0.0.1/gfwlist.pac` | 在当前目录生成 `gfwlist.pac` |
-| `tun` | 现有 redirect 接管 | 报错：未实现 | 报错：未实现 |
-| `soc` | 报错 | 只输出 `ALL_PROXY` 设置 | 只输出 `ALL_PROXY` 设置 |
+`WING_MODE` 决定接管方式，`WING_RULE` 决定哪些流量走代理。两者都不区分大小写，填错会报错退出，不会静默回退。
 
-`WING_RULE` 取值 `gfw`（默认，留空同此）、`chn`、`all`、`dir`；目前只实现 `gfw`，其余会报错退出。路由器的接管方式由平台固定，只有桌面模式受 `WING_MODE` 控制。
+| `WING_MODE` | 路由器 | macOS / Linux |
+| --- | --- | --- |
+| `auto`（默认，留空同此） | `red` | 有 sing-box 且能提权时 `tun`，否则 macOS 用 `pac`、Linux 用 `soc` |
+| `tun` | 降级为 `red` | sing-box 建立 TUN 接管全部 IPv4 流量，无 sing-box 报错 |
+| `red` | nftables 或 iptables/ipset 重定向，仅路由器 | 报错 |
+| `pac` | 报错 | macOS 设置系统 PAC；Linux 在当前目录生成 `gfwlist.pac`，需应用自行加载 |
+| `sys` | 报错 | macOS 设置系统 SOCKS 代理；Linux 报错 |
+| `soc` | 报错 | 只输出 `ALL_PROXY` 设置，不改系统配置 |
+
+`WING_RULE` 取值 `gfw`（默认，留空同此）、`chn`、`all`、`dir`；目前只实现 `gfw`，即只代理名单内的域名，其余会报错退出。
+
+**TUN** 用 sing-box 建立 TUN 设备并劫持 DNS：名单域名的查询走节点，其余用本地解析器；最终按嗅探出的域名匹配，命中名单走代理，内网地址和其余流量直连。PAC、TXT 和 dnsmasq CONF 三种名单都能提取域名并转换成规则集。SS、Trojan、VMess、VLESS、Hysteria2、TUIC、AnyTLS 和上游 SOCKS5 都通过 sing-box 出站；SSR 没有对应出站，TUN 下不支持。TUN 需要 root，脚本会用 `sudo` 重新执行自身；它没有 `pause` / `resume`，只能 `stop` / `start`。
+
+**red** 是路由器原有的透明代理路径，只处理命中名单地址集合的 IPv4 TCP，命中集合的 UDP/443 会被拒绝，以便客户端改用 TCP。
+
+`WING_NETWORK` 可指定 macOS 的网络服务。Linux 不能替父 shell 修改环境，`soc` 只输出 `ALL_PROXY` 设置。
 
 macOS 的 `pause` / `resume` / `stop` 会先查系统现状，只撤销 PAC URL 为 `http://127.0.0.1/gfwlist.pac` 或 SOCKS 服务器为 `127.0.0.1` 的设置，不会关闭其他程序设置的代理，也不必重复提供启动时的 `WING_MODE`。
 
@@ -120,11 +128,13 @@ macOS 的 `pause` / `resume` / `stop` 会先查系统现状，只撤销 PAC URL 
 | macOS | `/Library/WebServer/Documents/gfwlist.pac` |
 | Linux | 默认不生成名单；`pac` 模式使用当前目录的 `gfwlist.pac` |
 
+`tun` 模式从当前名单提取域名，生成 `/tmp/wing-rule.json` 作为 sing-box 规则集；名单更新后重新 `start` 即可重建。
+
 路由器可用 `WING_GFW_LIST` 指定名单。TXT 模式默认转换为同目录 CONF，由 dnsmasq 将名单查询转发到本机 5354，并把结果加入 ipset / nftset；CONF 也可直接提供。自定义 CONF 的完整路径必须包含 `gfwlist`，TXT 自动生成的 CONF 路径也一样，否则停止时无法清理 DNS 引用。`WING_CHINADNS=1` 改用 TXT 和 chinadns-ng 全量 DNS 分流，普通域名使用 `WING_DNS`，默认 `223.5.5.5`；该设置同时使脚本选择 iptables / ipset 路径。`WING_DNS` 不应指向路由器本机 DNS，以免循环。
 
 脚本仅在系统有 `nft`、dnsmasq 声明 `nftset` 且声明 `no-ipset`、并且未设置 `WING_CHINADNS=1` 时使用原生 nftables；其他情况选择 `iptables-nft` 或 `iptables` 配合 ipset。现有 CONF 如果与选中的集合类型不一致，脚本会将 `ipset` / `nftset` 规则转换为当前后端。OpenWrt 会修改 `/etc/dnsmasq.conf`，小米原厂模式会写入 `/tmp/dnsmasq.d/wing.conf`，要求该目录已被 dnsmasq 加载。
 
-透明代理只处理命中名单地址集合的 IPv4 TCP；命中集合的 UDP/443 被拒绝，以便支持回退的客户端改用 TCP。客户端需要使用路由器 DNS；DoH、缓存、IPv6、硬编码地址和共享 IP 都可能改变分流结果。脚本还预置少量固定 IPv4 地址。`pause` 只移除流量规则，不停止 DNS；`stop` 和 `restart` 会清理 nftables、iptables / ipset 规则及 Wing 的 DNS 配置，并重启 dnsmasq；重启 dnsmasq 失败时不会启动新客户端。客户端和 DNS 转发程序按进程名终止，可能影响其他同名服务。脚本不检查客户端是否成功启动；失败时可手动执行 `stop` 清理规则。
+`red` 模式只处理命中名单地址集合的 IPv4 TCP；命中集合的 UDP/443 被拒绝，以便支持回退的客户端改用 TCP。客户端需要使用路由器 DNS；DoH、缓存、IPv6、硬编码地址和共享 IP 都可能改变分流结果，`tun` 模式同样受 DNS 和共享 IP 影响。脚本还预置少量固定 IPv4 地址。`pause` 只移除流量规则，不停止 DNS；`stop` 和 `restart` 会清理 nftables、iptables / ipset 规则及 Wing 的 DNS 配置，并重启 dnsmasq；重启 dnsmasq 失败时不会启动新客户端。客户端和 DNS 转发程序按进程名终止，可能影响其他同名服务。脚本不检查客户端是否成功启动；失败时可手动执行 `stop` 清理规则。
 
 `update` 下载项目发布的名单，并按目标扩展名生成 TXT、dnsmasq CONF 或 PAC；更新非当前路径不会自动切换当前名单。下载失败会用两条兜底域名替换目标文件并提示重试。PAC 命中域名及其父域时使用 SOCKS5，代理不可用时允许直连；已有 PAC 不会自动随节点或 SOCKS 端口变化而更新。配置、日志和进程参数可能包含节点凭据。
 
