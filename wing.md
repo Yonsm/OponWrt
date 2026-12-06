@@ -14,7 +14,7 @@ Wing 是单实例代理脚本：按域名名单分流流量，接管方式可选
 | AnyTLS | 支持 AnyTLS 的 sing-box 版本 | 使用 AnyTLS 节点时选择 |
 | SOCKS5 | 直接使用上游；路由器还需 `ipt2socks` 转接 | 连接已有 SOCKS5 服务时使用 |
 
-一般可安装 sing-box：一个客户端可覆盖多种协议；需要 VLESS Reality 时可同时安装 Xray。路由器 DNS 推荐 `chinadns-ng`：它能过滤名单域名的 AAAA 查询，减少通过 IPv6 绕过 IPv4 代理；不可用时可使用 `dns2tcp`。表中的检查顺序是脚本现有行为，不代表性能高低；性能需要在目标设备上测试。
+一般可安装 sing-box：一个客户端可覆盖多种协议；需要 VLESS Reality 时可同时安装 Xray。路由器 DNS 分流方式由 `WING_DNS` 选择，见下文；默认仅转发名单域名，优先使用支持过滤的 chinadns-ng。表中的检查顺序是脚本现有行为，不代表性能高低；性能需要在目标设备上测试。
 
 VMess 支持 Base64 编码 JSON 格式，解析需要 `jsonfilter` 或 `jq`。VMess/VLESS 的 TCP、WebSocket、gRPC、HTTP Upgrade 和 TLS 参数支持以脚本实际映射为准；VLESS 还支持 Reality。Hysteria 2 支持 Salamander 混淆。不是所有分享链接参数、传输方式或客户端版本都受支持；`sslocal` 在路由器上必须编译包含 `redir` 功能。
 
@@ -29,7 +29,7 @@ SS / SSR 分享数据若使用包含 `-` 或 `_` 的 URL-safe Base64，在部分
 | 用途 | 软件包或要求 |
 | --- | --- |
 | VMess 分享链接解析 | `jsonfilter` 或 `jq` |
-| DNS | 带 `ipset` 或 `nftset` 支持的 `dnsmasq-full`；转发程序按 `chinadns-ng`、`dns2tcp`、`dns-forwarder` 顺序选择其中一个 |
+| DNS | 名单转发需要带 `ipset` 或 `nftset` 的 dnsmasq，以及 `chinadns-ng`、`dns2tcp` 或 `dns-forwarder` 之一；全量模式需要 `chinadns-ng` 和 ipset |
 | nftables 路径 | `nftables`（或发行版对应的 `nftables-nojson` / `nftables-json`）及 `kmod-nft-core`、`kmod-nft-nat` 等匹配当前内核的模块 |
 | iptables / ipset 路径 | `iptables` 或 `iptables-nft`、`ipset`、`kmod-ipt-ipset`，以及 `kmod-ipt-nat` 等支持 IPv4 `set`、`REDIRECT` 和 `REJECT` 的模块 |
 | 客户端 | 按需选择 `sing-box`、`xray-core`、`shadowsocks-rust-sslocal`、提供 `ss-local` / `ss-redir` 的 Shadowsocks libev、提供 `ssr-local` / `ssr-redir` 的 SSR 客户端、`trojan` |
@@ -130,9 +130,50 @@ macOS 的 `pause` / `resume` / `stop` 会先查系统现状，只撤销 PAC URL 
 
 `tun` 模式从当前名单提取域名，生成 `/tmp/wing-rule.json` 作为 sing-box 规则集；名单更新后重新 `start` 即可重建。
 
-路由器可用 `WING_GFW_LIST` 指定名单。TXT 模式默认转换为同目录 CONF，由 dnsmasq 将名单查询转发到本机 5354，并把结果加入 ipset / nftset；CONF 也可直接提供。自定义 CONF 的完整路径必须包含 `gfwlist`，TXT 自动生成的 CONF 路径也一样，否则停止时无法清理 DNS 引用。`WING_CHINADNS=1` 改用 TXT 和 chinadns-ng 全量 DNS 分流，普通域名使用 `WING_DNS`，默认 `223.5.5.5`；该设置同时使脚本选择 iptables / ipset 路径。`WING_DNS` 不应指向路由器本机 DNS，以免循环。
+路由器可用 `WING_GFW_LIST` 指定名单。自定义 CONF 的完整路径必须包含 `gfwlist`，TXT 自动生成的 CONF 路径也一样，否则停止时无法清理 DNS 引用。
 
-脚本仅在系统有 `nft`、dnsmasq 声明 `nftset` 且声明 `no-ipset`、并且未设置 `WING_CHINADNS=1` 时使用原生 nftables；其他情况选择 `iptables-nft` 或 `iptables` 配合 ipset。现有 CONF 如果与选中的集合类型不一致，脚本会将 `ipset` / `nftset` 规则转换为当前后端。OpenWrt 会修改 `/etc/dnsmasq.conf`，小米原厂模式会写入 `/tmp/dnsmasq.d/wing.conf`，要求该目录已被 dnsmasq 加载。
+### DNS 分流
+
+`WING_DNS` 不设置、留空与 `0` 相同。偶数档过滤名单 AAAA，奇数档不过滤；`2`、`3` 的非名单查询改用 `WING_DNS_SEVER`。路由器上 `2`、`3` 会交给 chinadns-ng 全量分流，**这不表示所有流量走代理**。
+
+| `WING_DNS` | DNS 接管范围 | 过滤 |
+| --- | --- | --- |
+| `0`（默认，留空同此） | 仅名单域名 | 尽可能过滤 AAAA、HTTPS/SVCB |
+| `1` | 仅名单域名 | 不过滤 |
+| `2` | 全量交给 chinadns-ng，名单走可信上游，其余走国内上游 | 过滤 AAAA；支持时过滤 HTTPS/SVCB |
+| `3` | 与 `2` 相同 | 不过滤 |
+
+- **默认 `0`**：dnsmasq 仅将名单查询转发给 Wing，其他查询仍按原有 dnsmasq 配置处理。优先使用 chinadns-ng 过滤；不可用时依次尝试 dns2tcp、dns-forwarder，并警告过滤未生效；都不可用则报错。
+- **`1`**：范围与 `0` 相同，但不增加过滤；按 chinadns-ng、dns2tcp、dns-forwarder 的顺序选择可用程序。
+- **`2`、`3`**：所有 DNS 查询均经 chinadns-ng，名单域名走可信上游 `tcp://8.8.8.8`，其余走国内上游；两档都需要 chinadns-ng 和 ipset。`2` 过滤，`3` 不过滤。
+
+过滤档位 `0`、`2` 对名单域名的 AAAA 查询启用过滤。chinadns-ng 支持 `--filter-qtype` 时，还过滤 HTTPS（65）和 SVCB（64）查询；该类型过滤作用于**所有经过 chinadns-ng 的查询**，因此在 `2` 档也会影响非名单域名。不支持时会警告。过滤可能影响纯 IPv6 网站或依赖 HTTPS/SVCB 记录的服务，且**不等于完全拦截 IPv6 或 QUIC**：DoH、缓存和硬编码 IP 等仍可能绕过。路由器防火墙仅对命中名单 IPv4 地址集合的 UDP/443 做拒绝。
+
+模式 `2`、`3` 使用 TXT 名单，国内上游由 **`WING_DNS_SEVER`** 指定，默认 `223.5.5.5`；参数名按此拼写，不是 `SERVER`。不要将它指向路由器自身，以免 DNS 循环。模式 `0`、`1` 优先使用 CONF，TXT 会转换为 CONF；更新当前名单后需重启 Wing 才能应用。
+
+```sh
+wing start                                      # 默认 0：仅名单，尽力过滤
+WING_DNS=1 wing start                           # 仅名单，不过滤
+WING_DNS=2 WING_DNS_SEVER=223.5.5.5 wing start # 非名单改用指定 DNS，过滤名单 AAAA
+WING_DNS=3 wing start                           # 非名单改用指定 DNS，不过滤
+```
+
+**macOS TUN 同样受 `WING_DNS` 控制**，但含义按平台落地：
+
+| `WING_DNS` | 名单 DNS | 非名单 DNS | 名单 AAAA |
+| --- | --- | --- | --- |
+| `0`（默认） | 经节点查可信 DNS | 启动前的原网络 DNS | 过滤 |
+| `1` | 经节点查可信 DNS | 启动前的原网络 DNS | 不过滤 |
+| `2` | 经节点查可信 DNS | `WING_DNS_SEVER` | 过滤 |
+| `3` | 经节点查可信 DNS | `WING_DNS_SEVER` | 不过滤 |
+
+启动 TUN 后，脚本把当前网络服务的系统 DNS 指向 TUN 地址，所有应用的查询都先进入 sing-box 判断：名单域名经节点查可信 DNS，其余直接问原网络 DNS（或指定的国内 DNS）。DNS 目标因此和流量走向一致，不再出现“系统拿到污染地址、代理却只按嗅探域名转发错误 IP”的情况。
+
+停止时恢复启动前的系统 DNS；如果期间你手动改过 DNS，则保留你的设置不覆盖。启动失败会回滚 DNS 设置。`1`、`3` 允许名单域名返回 IPv6 地址；默认档过滤名单 AAAA，让不支持 IPv6 出口的节点回退到 IPv4，非名单域名的 IPv6 不受影响。这里的过滤仍不等于完全拦截 IPv6 或 QUIC：应用自带 DoH/DoT、缓存和硬编码地址仍可能绕过。
+
+Linux 的 TUN 和 PAC、系统 SOCKS、仅 SOCKS 模式不统一接管系统 DNS，解析取决于应用和系统。
+
+模式 `0`、`1` 下，脚本仅在系统有 `nft`、dnsmasq 声明 `nftset` 且声明 `no-ipset` 时使用原生 nftables；其他情况选择 `iptables-nft` 或 `iptables` 配合 ipset。现有 CONF 如果与选中的集合类型不一致，脚本会将 `ipset` / `nftset` 规则转换为当前后端。OpenWrt 会修改 `/etc/dnsmasq.conf`，小米原厂模式会写入 `/tmp/dnsmasq.d/wing.conf`，要求该目录已被 dnsmasq 加载。
 
 `red` 模式只处理命中名单地址集合的 IPv4 TCP；命中集合的 UDP/443 被拒绝，以便支持回退的客户端改用 TCP。客户端需要使用路由器 DNS；DoH、缓存、IPv6、硬编码地址和共享 IP 都可能改变分流结果，`tun` 模式同样受 DNS 和共享 IP 影响。脚本还预置少量固定 IPv4 地址。`pause` 只移除流量规则，不停止 DNS；`stop` 和 `restart` 会清理 nftables、iptables / ipset 规则及 Wing 的 DNS 配置，并重启 dnsmasq；重启 dnsmasq 失败时不会启动新客户端。客户端和 DNS 转发程序按进程名终止，可能影响其他同名服务。脚本不检查客户端是否成功启动；失败时可手动执行 `stop` 清理规则。
 
