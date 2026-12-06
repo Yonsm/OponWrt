@@ -21,7 +21,6 @@ elif [ -f /etc/openwrt_release ]; then
 else
 	_MODE=SERVICE
 	if type networksetup >/dev/null 2>&1; then
-		[ -z "$WING_PAC" ] && WING_PAC=1
 		_OS=MACOS
 		_GFW_LIST=/Library/WebServer/Documents/gfwlist.pac
 	else
@@ -39,6 +38,35 @@ if [ $_MODE = ROUTER ]; then
 	fi
 	_GFW_LIST=${WING_GFW_LIST:-$_GFW_LIST}
 fi
+
+# 选项：WING_MODE=auto|sys|pac|tun|soc   WING_RULE=gfw|chn|all|dir
+# 只有启动校验选项并解析出实际模式；停止、暂停按系统现状撤销，不受参数影响
+case $1 in
+stop|pause|resume|status|-s|update|-h) ;;
+*)
+	_MODE_SEL=$(printf '%s' "${WING_MODE:-auto}" | tr 'A-Z' 'a-z')
+	case $_MODE_SEL in
+	auto)
+		if [ $_MODE = ROUTER ]; then _MODE_SEL=tun
+		elif [ $_OS = MACOS ]; then _MODE_SEL=pac
+		else _MODE_SEL=soc; fi
+		;;
+	sys|pac|tun|soc) ;;
+	*) echo "Invalid WING_MODE: $WING_MODE (auto|sys|pac|tun|soc)" >&2; exit 1 ;;
+	esac
+	case $(printf '%s' "${WING_RULE:-gfw}" | tr 'A-Z' 'a-z') in
+	gfw) ;;
+	chn|all|dir) echo "WING_RULE=$WING_RULE is not implemented yet (only gfw)" >&2; exit 1 ;;
+	*) echo "Invalid WING_RULE: $WING_RULE (gfw|chn|all|dir)" >&2; exit 1 ;;
+	esac
+	case $_MODE_SEL in
+	sys) [ $_OS = MACOS ] || { echo "WING_MODE=sys is only for macOS" >&2; exit 1; } ;;
+	pac) [ $_MODE != ROUTER ] || { echo "WING_MODE=pac is not for router" >&2; exit 1; } ;;
+	tun) [ $_MODE = ROUTER ] || { echo "WING_MODE=tun is not implemented on $_OS yet" >&2; exit 1; } ;;
+	soc) [ $_MODE != ROUTER ] || { echo "WING_MODE=soc is not for router" >&2; exit 1; } ;;
+	esac
+	;;
+esac
 
 log() {
 	case $1 in
@@ -241,11 +269,11 @@ decode_b64() {
 }
 
 prepare() {
-	[ $_MODE = SERVICE ] && [ "$WING_PAC" != "1" ] && return 0
+	[ $_MODE = SERVICE ] && [ "$_MODE_SEL" != "pac" ] && return 0
 	local IP=${1:-127.0.0.1} PORT=${2:-1080}
 	if [ ! -f $_GFW_LIST ]; then
 		update "$_GFW_LIST" "$IP" "$PORT"
-		[ $_OS = MACOS ] && [ "$WING_PAC" = "1" ] && sudo apachectl restart
+		[ $_OS = MACOS ] && [ "$_MODE_SEL" = "pac" ] && sudo apachectl restart
 	fi
 }
 
@@ -282,8 +310,9 @@ inject() {
 			$_FW $ACTION FORWARD -p udp --dport 443 -m set --match-set gfwlist dst -j REJECT --reject-with icmp-port-unreachable
 		fi
 	elif [ $_OS = MACOS ]; then
-		if [ -z "$WING_NETWORK" ]; then
-			local SDEV=`route -n get default 2> /dev/null | awk '/interface:/ {print $2; exit}'`
+		local SDEV PAC_URL= SOCKS_HOST=
+		if [ -z "$WING_NETWORK" ] && [ "$_MODE_SEL" != "soc" ]; then
+			SDEV=`route -n get default 2> /dev/null | awk '/interface:/ {print $2; exit}'`
 			WING_NETWORK=`networksetup -listnetworkserviceorder | awk -v dev="$SDEV" \
 			 '/^\([0-9]+\) / { name = $0; sub(/^\([0-9]+\) /, "", name) }
 			  /Device: / {
@@ -292,26 +321,49 @@ inject() {
 			  }'`
 			[ -z "$WING_NETWORK" ] && echo "Could not find valid network" && exit 2
 		fi
-		if [ $1 == -C ]; then
-			[ "$WING_PAC" = "1" ] &&
-			 networksetup -setautoproxystate "$WING_NETWORK" on ||
-			 networksetup -setsocksfirewallproxystate "$WING_NETWORK" on
-			return 0
-		elif [ $1 == -D ]; then
-			networksetup -setautoproxystate "$WING_NETWORK" off
-			networksetup -setsocksfirewallproxystate "$WING_NETWORK" off
-		else
-			echo "Local Network: $WING_NETWORK"
-			echo "export ALL_PROXY=socks5://$2:$3"
-			[ "$WING_PAC" = "1" ] &&
-			 networksetup setautoproxyurl "$WING_NETWORK" http://127.0.0.1/gfwlist.pac ||
-			 networksetup setsocksfirewallproxy "$WING_NETWORK" $2 $3
+		if [ -n "$WING_NETWORK" ]; then
+			PAC_URL=`networksetup -getautoproxyurl "$WING_NETWORK" 2>/dev/null | awk '/^URL:/ {print $2}'`
+			SOCKS_HOST=`networksetup -getsocksfirewallproxy "$WING_NETWORK" 2>/dev/null | awk '/^Server:/ {print $2}'`
 		fi
+		case $1 in
+		-C)
+			if [ "$PAC_URL" = http://127.0.0.1/gfwlist.pac ]; then
+				networksetup -setautoproxystate "$WING_NETWORK" on
+			elif [ "$SOCKS_HOST" = 127.0.0.1 ]; then
+				networksetup -setsocksfirewallproxystate "$WING_NETWORK" on
+			else
+				echo "Set ALL_PROXY in your shell to resume proxying."
+			fi
+			return 0
+			;;
+		-D)
+			[ -n "$PAC_URL" ] && [ "$PAC_URL" = http://127.0.0.1/gfwlist.pac ] &&
+				networksetup -setautoproxystate "$WING_NETWORK" off
+			[ -n "$SOCKS_HOST" ] && [ "$SOCKS_HOST" = 127.0.0.1 ] &&
+				networksetup -setsocksfirewallproxystate "$WING_NETWORK" off
+			return 0
+			;;
+		*)
+			case $_MODE_SEL in
+			pac)
+				echo "Local Network: $WING_NETWORK"
+				echo "export ALL_PROXY=socks5://$2:$3"
+				networksetup setautoproxyurl "$WING_NETWORK" http://127.0.0.1/gfwlist.pac
+				;;
+			sys)
+				echo "Local Network: $WING_NETWORK"
+				echo "export ALL_PROXY=socks5://$2:$3"
+				networksetup setsocksfirewallproxy "$WING_NETWORK" $2 $3
+				;;
+			*) echo "export ALL_PROXY=socks5h://$2:$3";;
+			esac
+			;;
+		esac
 	elif [ $_OS = LINUX ]; then
 		case $1 in
 		-A)
 			echo "export ALL_PROXY=socks5h://$2:$3"
-			[ "$WING_PAC" != "1" ] || echo "PAC file: $_GFW_LIST (configure your application manually)"
+			[ "$_MODE_SEL" != "pac" ] || echo "PAC file: $_GFW_LIST (configure your application manually)"
 			;;
 		-D) echo "unset ALL_PROXY";;
 		-C) echo "Set ALL_PROXY in your shell to resume proxying.";;
@@ -355,11 +407,13 @@ proxy() {
 	if [ $_MODE = ROUTER ]; then
 		[ "$_NFT" = 1 ] && local FW=nftables || local FW=iptables/ipset
 		echo "FIREWALL: $FW"
-		echo "MODE: GFW list"
-	elif [ $_OS = MACOS ]; then
-		[ "$WING_PAC" = 1 ] && echo "MODE: system PAC" || echo "MODE: system SOCKS"
+		echo "MODE: redirect / gfw"
 	else
-		echo "MODE: manual SOCKS"
+		case $_MODE_SEL in
+		pac) echo "MODE: system PAC / gfw";;
+		sys) echo "MODE: system SOCKS";;
+		*) echo "MODE: manual SOCKS";;
+		esac
 	fi
 }
 
