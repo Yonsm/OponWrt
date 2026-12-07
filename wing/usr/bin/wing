@@ -416,10 +416,10 @@ proxy() {
 			nft -f - <<EOF
 add table inet wing
 add set inet wing gfwlist { type ipv4_addr; flags interval; }
-add element inet wing gfwlist { 8.8.8.8, 140.82.114.26, $(printf '%s' "$_TG_V4" | tr ' ' ,) }
+add element inet wing gfwlist { 8.8.8.8, $(printf '%s' "$_TG_V4" | tr ' ' ,) }
 EOF
 		else
-			{ echo "create gfwlist nethash -exist"; for IP in 8.8.8.8 140.82.114.26 $_TG_V4; do echo "add gfwlist $IP -exist"; done; } | ipset restore
+			{ echo "create gfwlist nethash -exist"; for IP in 8.8.8.8 $_TG_V4; do echo "add gfwlist $IP -exist"; done; } | ipset restore
 		fi
 		dns on || { [ "$_NFT" = 1 ] && nft delete table inet wing 2>/dev/null || ipset destroy gfwlist 2>/dev/null; return 1; }
 	fi
