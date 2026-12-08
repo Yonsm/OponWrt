@@ -18,7 +18,7 @@ Wing 是单实例代理脚本：按域名名单分流流量，接管方式可选
 
 VMess 支持 Base64 编码 JSON 格式，解析需要 `jsonfilter` 或 `jq`。VMess/VLESS 的 TCP、WebSocket、gRPC、HTTP Upgrade 和 TLS 参数支持以脚本实际映射为准；VLESS 还支持 Reality。Hysteria 2 支持 Salamander 混淆。不是所有分享链接参数、传输方式或客户端版本都受支持；`sslocal` 在路由器上必须编译包含 `redir` 功能。
 
-上游 SOCKS5 仅支持无认证连接。节点服务器地址目前仅支持域名和 IPv4，不支持 IPv6 字面量。部分特殊字符、插件参数、SS/SSR 编码形式不保证兼容；使用传统 SS/SSR 命令行客户端时密码不要包含空格。Trojan 和 sing-box 的 TLS 配置关闭证书验证；Xray 使用默认验证。Reality 使用自己的公钥验证机制。
+上游 SOCKS5 仅支持无认证连接。节点服务器地址支持域名、IPv4 和 `[IPv6]` 字面量。部分特殊字符、插件参数、SS/SSR 编码形式不保证兼容；使用传统 SS/SSR 命令行客户端时密码不要包含空格。Trojan、sing-box 与 Xray 的 TLS 配置默认开启证书验证，如需跳过可在分享链接中添加 `allowInsecure=1`（或 `insecure=1`）。Reality 使用自己的公钥验证机制。
 
 SS / SSR 分享数据若使用包含 `-` 或 `_` 的 URL-safe Base64，在部分系统上可能解码失败；VMess 会转换这两个字符。SS 用户信息采用明文格式时，空密码会被误判为 Base64 格式，无法正确解析。
 
@@ -107,9 +107,11 @@ Linux 需要 Bash。VMess 另需 `jq` 或 `jsonfilter`。客户端须在 `PATH` 
 | `sys` | 报错 | macOS 设置系统 SOCKS 代理；Linux 报错 |
 | `soc` | 报错 | 只输出 `ALL_PROXY` 设置，不改系统配置 |
 
-`WING_RULE` 取值 `gfw`（默认，留空同此）、`chn`、`all`、`dir`；目前只实现 `gfw`，即只代理名单内的域名，其余会报错退出。
+`WING_RULE` 取值 `gfw`（默认，留空同此）、`all`、`chn`、`dir`；目前实现 `gfw`（仅代理名单内域名）与 `all`（仅 `tun` 模式支持，除内网 IP 外全流量走代理、DNS 默认走远端），`chn` / `dir` 会报错退出。
 
-**TUN** 用 sing-box 建立 TUN 设备并劫持 DNS：名单域名的查询走节点，其余用本地解析器；最终按嗅探出的域名匹配，命中名单走代理，内网地址和其余流量直连。PAC、TXT 和 dnsmasq CONF 三种名单都能提取域名并转换成规则集。SS、Trojan、VMess、VLESS、Hysteria2、TUIC、AnyTLS 和上游 SOCKS5 都通过 sing-box 出站；SSR 没有对应出站，TUN 下不支持。TUN 需要 root，脚本会用 `sudo` 重新执行自身；它没有 `pause` / `resume`，只能 `stop` / `start`。
+`WING_AI_URL` 可指定第二个节点，将主流 AI 服务域名（Gemini / AI Studio / Antigravity、OpenAI / ChatGPT、Claude、Grok、Perplexity、Cursor、Copilot、Poe 等）单独分流到 `ai` 出站，需要 sing-box 且仍须提供主节点，支持 `tun`、`red`、`pac`、`sys` 等模式。`WING_AI_DOMAINS` 用逗号分隔自定义 AI 域名（默认覆盖内置列表）；以 `+` 开头（如 `+foo.com,bar.com`）则在内置列表基础上追加；在 `pac` / `red` 模式下，不在 `gfwlist` 内的自定义域名不会进入 sing-box（`tun` / `sys` 无此限制）。
+
+**TUN** 用 sing-box 建立 TUN 设备并劫持 DNS：`gfw` 模式下名单域名走节点、其余用本地解析器，命中名单走代理，内网和其余流量直连；`all` 模式下 DNS 默认走节点，除内网地址外全部走代理。PAC、TXT 和 dnsmasq CONF 三种名单都能提取域名并转换成规则集。SS、Trojan、VMess、VLESS、Hysteria2、TUIC、AnyTLS 和上游 SOCKS5 都通过 sing-box 出站；SSR 没有对应出站，TUN 或 `WING_AI_URL` 下不支持。TUN 需要 root，脚本会用 `sudo` 重新执行自身；它没有 `pause` / `resume`，只能 `stop` / `start`。
 
 **red** 是路由器原有的透明代理路径，只处理命中名单地址集合的 IPv4 TCP，命中集合的 UDP/443 会被拒绝，以便客户端改用 TCP。
 
@@ -119,7 +121,7 @@ macOS 的 `pause` / `resume` / `stop` 会先查系统现状，只撤销 PAC URL 
 
 ## 运行和分流规则
 
-将 Wing 放入 `PATH` 并配置节点后，使用 `start`、`restart`、`pause`、`resume`、`stop` 管理；节点可通过 `WING_URL` 提供。切换节点使用 `restart`，重复 `start` 不会自动清理旧实例。`status` 跟随日志，并非健康检查；`status 2`、`status t`、`status s`、`status y` 分别查看转接日志、规则、地址集合和系统日志。`-v0/-v1` 前台运行，`-v2/-v3` 后台写日志，`-v4/-v5` 后台运行。
+将 Wing 放入 `PATH` 并配置节点后，使用 `start`、`restart`、`pause`、`resume`、`stop` 管理；节点可通过 `WING_URL` 提供。再次执行 `start` 或 `restart` 都会先自动清理旧实例再启动。`status` 跟随日志，并非健康检查；`status 2`、`status t`、`status s`、`status y` 分别查看转接日志、规则、地址集合和系统日志。`-v0/-v1` 前台运行，`-v2/-v3` 后台写日志，`-v4/-v5` 后台运行。
 
 | 平台 | 默认名单 / 行为 |
 | --- | --- |
@@ -134,7 +136,7 @@ macOS 的 `pause` / `resume` / `stop` 会先查系统现状，只撤销 PAC URL 
 
 ### DNS 分流
 
-`WING_DNS` 不设置、留空与 `0` 相同。偶数档过滤名单 AAAA，奇数档不过滤；`2`、`3` 的非名单查询改用 `WING_DNS_SEVER`。路由器上 `2`、`3` 会交给 chinadns-ng 全量分流，**这不表示所有流量走代理**。
+`WING_DNS` 不设置、留空与 `0` 相同。偶数档过滤名单 AAAA，奇数档不过滤；`2`、`3` 的非名单查询改用 `WING_DNS_SERVER`。路由器上 `2`、`3` 会交给 chinadns-ng 全量分流，**这不表示所有流量走代理**。
 
 | `WING_DNS` | DNS 接管范围 | 过滤 |
 | --- | --- | --- |
@@ -149,13 +151,13 @@ macOS 的 `pause` / `resume` / `stop` 会先查系统现状，只撤销 PAC URL 
 
 过滤档位 `0`、`2` 对名单域名的 AAAA 查询启用过滤。chinadns-ng 支持 `--filter-qtype` 时，还过滤 HTTPS（65）和 SVCB（64）查询；该类型过滤作用于**所有经过 chinadns-ng 的查询**，因此在 `2` 档也会影响非名单域名。不支持时会警告。过滤可能影响纯 IPv6 网站或依赖 HTTPS/SVCB 记录的服务，且**不等于完全拦截 IPv6 或 QUIC**：DoH、缓存和硬编码 IP 等仍可能绕过。路由器防火墙仅对命中名单 IPv4 地址集合的 UDP/443 做拒绝。
 
-模式 `2`、`3` 使用 TXT 名单，国内上游由 **`WING_DNS_SEVER`** 指定，默认 `223.5.5.5`；参数名按此拼写，不是 `SERVER`。不要将它指向路由器自身，以免 DNS 循环。模式 `0`、`1` 优先使用 CONF，TXT 会转换为 CONF；更新当前名单后需重启 Wing 才能应用。
+模式 `2`、`3` 使用 TXT 名单，国内上游由 **`WING_DNS_SERVER`**指定，默认 `223.5.5.5`。不要将它指向路由器自身，以免 DNS 循环。模式 `0`、`1` 优先使用 CONF，TXT 会转换为 CONF；更新当前名单后需重启 Wing 才能应用。
 
 ```sh
-wing start                                      # 默认 0：仅名单，尽力过滤
-WING_DNS=1 wing start                           # 仅名单，不过滤
-WING_DNS=2 WING_DNS_SEVER=223.5.5.5 wing start # 非名单改用指定 DNS，过滤名单 AAAA
-WING_DNS=3 wing start                           # 非名单改用指定 DNS，不过滤
+wing start                                       # 默认 0：仅名单，尽力过滤
+WING_DNS=1 wing start                            # 仅名单，不过滤
+WING_DNS=2 WING_DNS_SERVER=223.5.5.5 wing start  # 非名单改用指定 DNS，过滤名单 AAAA
+WING_DNS=3 wing start                            # 非名单改用指定 DNS，不过滤
 ```
 
 **macOS TUN 同样受 `WING_DNS` 控制**，但含义按平台落地：
