@@ -597,8 +597,7 @@ core_singbox() {
 		[ "$_DNS_FILTER" = 1 ] && AI_AAAA='{"domain_suffix":['"$AI_JSON"'],"query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"},'
 	fi
 	if [ "$_MODE_SEL" = tun ]; then
-		local UPSTREAM=${_TUN_UPSTREAM:-$_DNS_SERVER} LOCAL_DNS DRULES= DFINAL=remote RSET= REXTRA= RFINAL=proxy
-		[ "$UPSTREAM" = dhcp ] && LOCAL_DNS='{"type":"dhcp","tag":"local"}' || LOCAL_DNS='{"type":"udp","tag":"local","server":"'"$UPSTREAM"'"}'
+		local DRULES= DFINAL=remote RSET= REXTRA= RFINAL=proxy
 		if [ "$_RULE_SEL" = all ]; then
 			[ "$_DNS_FILTER" = 1 ] && DRULES='{"query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"}'
 		else
@@ -610,7 +609,7 @@ core_singbox() {
 			RSET='"rule_set":[{"type":"local","tag":"gfw","format":"source","path":"/tmp/wing-rule.json"}],'
 			REXTRA=',{"ip_cidr":['"${TG%,}"'],"outbound":"proxy"},{"rule_set":"gfw","outbound":"proxy"}'
 		fi
-		TUN=',"dns":{"servers":[{"type":"https","tag":"remote","server":"1.1.1.1","detour":"proxy"},'"$LOCAL_DNS"'],"rules":['"$DRULES"'],"final":"'"$DFINAL"'"}'
+		TUN=',"dns":{"servers":[{"type":"https","tag":"remote","server":"1.1.1.1","detour":"proxy"},{"type":"udp","tag":"local","server":"'"${_TUN_UPSTREAM:-$_DNS_SERVER}"'"}],"rules":['"$DRULES"'],"final":"'"$DFINAL"'"}'
 		TUN="$TUN"',"route":{"auto_detect_interface":true,"default_domain_resolver":{"server":"local"},'"$RSET"'"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"},{"ip_is_private":true,"outbound":"direct"}'"$AI_ROUTE$REXTRA"'],"final":"'"$RFINAL"'"}'
 	elif [ -n "$AI_OB" ]; then
 		TUN=',"route":{"rules":[{"action":"sniff"}'"$AI_ROUTE"'],"final":"proxy"}'
@@ -674,11 +673,16 @@ start() {
 
 	if [ "$_MODE_SEL" = tun ] && [ $_OS = MACOS ]; then
 		tun_dns_save "$_TUN_IP" || die "No active network service found; check your connection"
-		case $_DNS_CHOICE in
-		0|1) local BAK=$(sed -n 2p "$_TUN_STATE")
-		     [ "$BAK" = Empty ] && _TUN_UPSTREAM=dhcp || _TUN_UPSTREAM=${BAK%% *} ;;
-		*) _TUN_UPSTREAM=$_DNS_SERVER ;;
-		esac
+		if [ "$_DNS_SERVER" = sys ]; then
+			_TUN_UPSTREAM=$(scutil --dns 2>/dev/null | awk '/nameserver\[0\]/ {print $3; exit}')
+			: "${_TUN_UPSTREAM:=223.5.5.5}"
+		else
+			case $_DNS_CHOICE in
+			0|1) local BAK=$(sed -n 2p "$_TUN_STATE")
+			     [ "$BAK" = Empty ] && _TUN_UPSTREAM=$_DNS_SERVER || _TUN_UPSTREAM=${BAK%% *} ;;
+			*) _TUN_UPSTREAM=$_DNS_SERVER ;;
+			esac
+		fi
 	fi
 
 	local PROTOCOL= PORT= IN_HOST=127.0.0.1 IN_PORT=1080 HOST USER PASS SNI PATH_VALUE HOST_VALUE USE_SB=
