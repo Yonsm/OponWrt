@@ -203,6 +203,7 @@ if [ -f "$M/luci-mod-network.json" ]; then
 		-e 's/"title": "DNS"/"title": "网络域名"/g' "$M/luci-mod-network.json" && rm -f "$M/luci-mod-network.json.bak"
 fi
 [ -f "$M/luci-app-aria2.json" ] && sed -i.bak 's/"title": "Aria2"/"title": "下载服务"/g' "$M/luci-app-aria2.json" && rm -f "$M/luci-app-aria2.json.bak"
+[ -f "$M/luci-app-dockerman.json" ] && sed -i.bak 's/"title": "Dockerman JS"/"title": "容器管理"/g' "$M/luci-app-dockerman.json" && rm -f "$M/luci-app-dockerman.json.bak"
 if [ -f "$M/luci-app-firewall.json" ]; then
 	sed -i.bak 's/"title": "Firewall"/"title": "防火长城"/g' "$M/luci-app-firewall.json" && rm -f "$M/luci-app-firewall.json.bak"
 fi
