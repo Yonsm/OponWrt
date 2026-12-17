@@ -204,6 +204,14 @@ dns() {
 	/etc/init.d/dnsmasq restart
 }
 
+dns_dirty() {
+	if [ -d "$_DNSMASQ_CONF" ]; then [ -f "$_DNSMASQ_CONF/wing.conf" ]
+	elif [ -f "$_DNSMASQ_CONF" ]; then
+		grep -qE '^server=/#/127\.0\.0\.1#5354$|^conf-file=.*gfwlist' "$_DNSMASQ_CONF" ||
+			grep -Fqx "conf-file=${_GFW_LIST%.txt}.conf" "$_DNSMASQ_CONF"
+	else return 1; fi
+}
+
 tun_dns_set() {
 	local NET BAK TUN_IP STATE=$_TUN_STATE
 	[ ! -f "$STATE" ] && [ -f /tmp/wing-tun.state ] && STATE=/tmp/wing-tun.state
@@ -759,7 +767,7 @@ start() {
 stop() {
 	local ACTIVE=
 	if [ -f /tmp/wing.pid ] || [ -f /tmp/wing-tun.json ] || [ -f "$_TUN_STATE" ] || [ -f /tmp/wing-tun.state ] || [ -f /tmp/wing-socks ] || mac_tun_dns_dirty; then ACTIVE=1
-	elif [ $_MODE = ROUTER ] && { nft list table inet wing >/dev/null 2>&1 || ipset -L gfwlist >/dev/null 2>&1; }; then ACTIVE=1; fi
+	elif [ $_MODE = ROUTER ] && { nft list table inet wing >/dev/null 2>&1 || ipset -L gfwlist >/dev/null 2>&1 || dns_dirty; }; then ACTIVE=1; fi
 	if [ -z "$ACTIVE" ]; then
 		[ -n "$1" ] || echo "Wing is not running"
 		return 0
