@@ -64,6 +64,7 @@ esac
 
 : "${_RULE_SEL:=gfw}" "${_DNS_SEL:=fwd}" "${_DNS_SERVER:=223.5.5.5}" "${_DNS_CHOICE:=0}" "${_DNS_FILTER:=0}"
 _TUN_IP=${WING_TUN_IP:-172.19.0.1} _TUN_UPSTREAM=
+[ $_OS = MACOS ] && _TUN_STATE=/var/db/wing-tun.state || _TUN_STATE=/tmp/wing-tun.state
 _TG_V4="91.105.192.0/23 91.108.4.0/22 91.108.8.0/21 91.108.16.0/21 91.108.56.0/22 149.154.160.0/20 185.76.151.0/24"
 _TG_V6="2001:67c:4e8::/48 2001:b28:f23c::/47 2001:b28:f23f::/48 2a0a:f280::/32"
 _AI_DOMAINS="gemini.google.com,generativelanguage.googleapis.com,aistudio.google.com,antigravity.google,antigravity.google.com,daily-cloudcode-pa.googleapis.com,cloudcode-pa.googleapis.com,aicode.googleapis.com,aiplatform.googleapis.com,bard.google.com,ai.google.dev,deepmind.google,deepmind.com,ai.dev,ai.studio,notebooklm.google.com,labs.google,makersuite.google.com,openai.com,chatgpt.com,chat.com,sora.com,oaistatic.com,oaiusercontent.com,claude.ai,claude.com,claudeusercontent.com,anthropic.com,grok.com,x.ai,perplexity.ai,pplx.ai,cursor.com,cursor.sh,githubcopilot.com,poe.com"
@@ -99,6 +100,20 @@ mac_network() {
 	[ -n "$WING_NETWORK" ]
 }
 
+mac_dns() {
+	local D=$(networksetup -getdnsservers "$1" 2>/dev/null | tr '\n' ' ')
+	case $D in *"There aren't any"*) echo Empty;; *) echo "${D% }";; esac
+}
+
+mac_dns_set() {
+	networksetup -setdnsservers "$1" $2 >/dev/null 2>&1 || return 1
+	dscacheutil -flushcache 2>/dev/null; killall -HUP mDNSResponder 2>/dev/null
+}
+
+mac_tun_dns_dirty() {
+	[ $_OS = MACOS ] && mac_network && [ "$(mac_dns "$WING_NETWORK")" = "$_TUN_IP" ]
+}
+
 # 提前校验 URL、活跃网络（macOS tun/pac/sys）并处理 root 状态与提权，避免白弹密码或残留文件
 if [ -n "$_MODE_SEL" ]; then
 	case $1 in start|restart|-v|-v[0-5]) _U=$2;; *) _U=$1;; esac
@@ -109,13 +124,15 @@ if [ -n "$_MODE_SEL" ]; then
 fi
 if [ "$(id -u)" != 0 ]; then
 	_ROOT= _HAS_ROOT=
-	if [ -f /tmp/wing-tun.json ] || [ -f /tmp/wing-tun.state ]; then
+	if [ -f /tmp/wing-tun.json ] || [ -f "$_TUN_STATE" ] || [ -f /tmp/wing-tun.state ]; then
 		_HAS_ROOT=1
 		case $1 in
 		pause) die "WING_MODE=tun has no pause; use stop" ;;
 		resume) die "WING_MODE=tun has no resume; use start" ;;
 		esac
 	elif [ -f /tmp/wing.pid ] && [ ! -w /tmp/wing.pid ]; then
+		_HAS_ROOT=1
+	elif { [ "$1" = stop ] || [ -n "$_MODE_SEL" ]; } && mac_tun_dns_dirty; then
 		_HAS_ROOT=1
 	fi
 	if [ "$_MODE_SEL" = tun ] || { [ "$1" = stop ] && [ -n "$_HAS_ROOT" ]; }; then
@@ -187,29 +204,20 @@ dns() {
 	/etc/init.d/dnsmasq restart
 }
 
-_TUN_STATE=/tmp/wing-tun.state
-
-mac_dns() {
-	local D=$(networksetup -getdnsservers "$1" 2>/dev/null | tr '\n' ' ')
-	case $D in *"There aren't any"*) echo Empty;; *) echo "${D% }";; esac
-}
-
-mac_dns_set() {
-	networksetup -setdnsservers "$1" $2 >/dev/null 2>&1 || return 1
-	dscacheutil -flushcache 2>/dev/null; killall -HUP mDNSResponder 2>/dev/null
-}
-
-tun_dns_save() { mac_network && printf '%s\n%s\n%s\n' "$WING_NETWORK" "$(mac_dns "$WING_NETWORK")" "$1" > "$_TUN_STATE"; }
-
 tun_dns_set() {
-	local NET BAK TUN_IP
-	[ -f "$_TUN_STATE" ] || return 1
-	{ read -r NET; read -r BAK; read -r TUN_IP; } < "$_TUN_STATE" 2>/dev/null ||
-		{ [ "$1" = off ] && rm -f "$_TUN_STATE" 2>/dev/null; return 1; }
+	local NET BAK TUN_IP STATE=$_TUN_STATE
+	[ ! -f "$STATE" ] && [ -f /tmp/wing-tun.state ] && STATE=/tmp/wing-tun.state
+	if [ ! -f "$STATE" ]; then
+		[ "$1" = off ] && mac_tun_dns_dirty && { mac_dns_set "$WING_NETWORK" Empty; return $?; }
+		return 1
+	fi
+	{ read -r NET; read -r BAK; read -r TUN_IP; } < "$STATE" 2>/dev/null ||
+		{ [ "$1" = off ] && rm -f "$STATE" 2>/dev/null; return 1; }
 	if [ "$1" = off ]; then
+		[ "$BAK" = "$TUN_IP" ] && BAK=Empty
 		[ "$(mac_dns "$NET")" = "$TUN_IP" ] && mac_dns_set "$NET" "$BAK"
-		rm -f "$_TUN_STATE" 2>/dev/null ||
-			echo "Left $_TUN_STATE for root cleanup (run: sudo wing stop)" >&2
+		rm -f "$STATE" 2>/dev/null ||
+			echo "Left $STATE for root cleanup (run: sudo wing stop)" >&2
 	else
 		[ "$(mac_dns "$NET")" = "$TUN_IP" ] || mac_dns_set "$NET" "$TUN_IP"
 	fi
@@ -671,18 +679,20 @@ start() {
 	if [ -n "$2" ]; then parse_url "$2"
 	elif [ -z "$_PROT" ]; then [ -n "$WING_URL" ] || usage; parse_url "$WING_URL"; fi
 
+	local _TUN_BAK=
 	if [ "$_MODE_SEL" = tun ] && [ $_OS = MACOS ]; then
-		tun_dns_save "$_TUN_IP" || die "No active network service found; check your connection"
+		mac_network || die "No active network service found; check your connection"
+		_TUN_BAK=$(mac_dns "$WING_NETWORK")
+		[ "$_TUN_BAK" = "$_TUN_IP" ] && _TUN_BAK=Empty
 		if [ "$_DNS_SERVER" = sys ]; then
-			_TUN_UPSTREAM=$(scutil --dns 2>/dev/null | awk '/nameserver\[0\]/ {print $3; exit}')
+			_TUN_UPSTREAM=$(scutil --dns 2>/dev/null | awk -v ip="$_TUN_IP" '/nameserver\[[0-9]+\]/ && $3 != ip {print $3; exit}')
 			: "${_TUN_UPSTREAM:=223.5.5.5}"
+		elif [ "$_DNS_CHOICE" = 0 ] || [ "$_DNS_CHOICE" = 1 ]; then
+			[ "$_TUN_BAK" = Empty ] && _TUN_UPSTREAM=$_DNS_SERVER || _TUN_UPSTREAM=${_TUN_BAK%% *}
 		else
-			case $_DNS_CHOICE in
-			0|1) local BAK=$(sed -n 2p "$_TUN_STATE")
-			     [ "$BAK" = Empty ] && _TUN_UPSTREAM=$_DNS_SERVER || _TUN_UPSTREAM=${BAK%% *} ;;
-			*) _TUN_UPSTREAM=$_DNS_SERVER ;;
-			esac
+			_TUN_UPSTREAM=$_DNS_SERVER
 		fi
+		[ "$_TUN_UPSTREAM" = "$_TUN_IP" ] && _TUN_UPSTREAM=223.5.5.5
 	fi
 
 	local PROTOCOL= PORT= IN_HOST=127.0.0.1 IN_PORT=1080 HOST USER PASS SNI PATH_VALUE HOST_VALUE USE_SB=
@@ -741,13 +751,14 @@ start() {
 		sleep 0.2; N=$((N + 1))
 	done
 	[ $N -lt 30 ] || { stop keep_log; die "TUN interface did not come up in 6s"; }
+	printf '%s\n%s\n%s\n' "$WING_NETWORK" "$_TUN_BAK" "$_TUN_IP" > "$_TUN_STATE"
 	tun_dns_set on || { stop keep_log; die "could not switch system DNS; settings restored"; }
 	[ "$_RULE_SEL" = all ] && echo "DNS: system -> $_TUN_IP (all via node)" || echo "DNS: system -> $_TUN_IP (list via node, others ${_TUN_UPSTREAM:-original})"
 }
 
 stop() {
 	local ACTIVE=
-	if [ -f /tmp/wing.pid ] || [ -f /tmp/wing-tun.json ] || [ -f /tmp/wing-tun.state ] || [ -f /tmp/wing-socks ]; then ACTIVE=1
+	if [ -f /tmp/wing.pid ] || [ -f /tmp/wing-tun.json ] || [ -f "$_TUN_STATE" ] || [ -f /tmp/wing-tun.state ] || [ -f /tmp/wing-socks ] || mac_tun_dns_dirty; then ACTIVE=1
 	elif [ $_MODE = ROUTER ] && { nft list table inet wing >/dev/null 2>&1 || ipset -L gfwlist >/dev/null 2>&1; }; then ACTIVE=1; fi
 	if [ -z "$ACTIVE" ]; then
 		[ -n "$1" ] || echo "Wing is not running"
@@ -768,7 +779,7 @@ stop() {
 	else
 		killall trojan ssr-local ssr-redir ss-local ss-redir sslocal ssredir ssr-client ipt2socks xray sing-box 2>/dev/null
 	fi
-	rm -f /tmp/wing.pid /tmp/wing-socks /tmp/trojan.conf /tmp/ssr.conf /tmp/wing-modern.json /tmp/wing-tun.json /tmp/wing-rule.json /tmp/ipt2socks.log
+	rm -f /tmp/wing.pid /tmp/wing-socks /tmp/wing-tun.state /tmp/trojan.conf /tmp/ssr.conf /tmp/wing-modern.json /tmp/wing-tun.json /tmp/wing-rule.json /tmp/ipt2socks.log
 	[ "$1" = keep_log ] || rm -f /tmp/wing.log
 	[ $_MODE = ROUTER ] && { dns off; /etc/init.d/dnsmasq restart || return 1; }
 	[ "$1" = keep_log ] || echo "Wing service stopped"
